@@ -93,13 +93,34 @@ def _field_missing(val, *, requires_account_id=False) -> bool:
     return False
 
 
+REQUIRES_FIELD_LABELS = {
+    "customfield_10855": "Target Version",
+}
+
+
 @register_check("field_present")
 class FieldPresentCheck(BaseCheck):
-    """Verifies one or more Jira fields have non-null, non-empty values."""
+    """Verifies one or more Jira fields have non-null, non-empty values.
+
+    ``requires_field`` makes the check N/A when a prerequisite field is
+    empty, so a dependent requirement is not reported as a failure before
+    it can be satisfied (e.g. Fix Version before a Target Version exists).
+    """
 
     def evaluate(self, issue: dict) -> CheckResult:
         fields = self.config.get("fields", [])
         issue_fields = issue.get("fields", {})
+        requires = self.config.get("requires_field")
+        if requires and _field_missing(
+                issue_fields.get(requires),
+                requires_account_id=requires in USER_PICKER_FIELDS):
+            label = REQUIRES_FIELD_LABELS.get(requires, requires)
+            return CheckResult(
+                name=self.name,
+                passed=True,
+                not_applicable=True,
+                details=f"N/A — requires {label} to be set first",
+            )
         missing = [
             f for f in fields
             if _field_missing(

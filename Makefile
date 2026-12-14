@@ -12,13 +12,13 @@ test-unit:          ## Run unit tests only
 test-integration:   ## Run integration tests (jira-emulator)
 	uv run pytest tests/test_quality_gate.py tests/test_label_management.py -v --tb=short
 
-run:                ## Run full batch (RICE + gate labels)
+run:                ## Run full batch gate evaluation
 	uv run python scripts/quality_gate.py
 
-run-dry:            ## Run full batch dry run (RICE only, no gate labels, no Jira writes)
+run-dry:            ## Run full batch dry run (no Jira writes)
 	uv run python scripts/quality_gate.py --dry-run
 
-run-issue:          ## Run single issue (RICE + gate labels). Usage: make run-issue ISSUE=RHAISTRAT-1745
+run-issue:          ## Run single issue gate evaluation. Usage: make run-issue ISSUE=RHAISTRAT-1745
 	uv run python scripts/quality_gate.py --issue $(ISSUE)
 
 run-issue-dry:      ## Run single issue dry run. Usage: make run-issue-dry ISSUE=RHAISTRAT-1745

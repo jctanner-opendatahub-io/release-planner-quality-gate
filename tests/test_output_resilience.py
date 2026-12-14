@@ -40,7 +40,48 @@ def _write_config(tmp_path):
             "gate_fail": "rp-qg1-fail",
             "auto_rice": "rp-qg1-auto-rice",
         },
-        "checks": {"hard_checks": []},
+        "checks": {
+            "hard_checks": [
+                {
+                    "name": "has_pm",
+                    "type": "field_present",
+                    "fields": ["customfield_10469"],
+                },
+                {
+                    "name": "has_target_version",
+                    "type": "field_present",
+                    "fields": ["customfield_10855"],
+                },
+                {
+                    "name": "has_release_type",
+                    "type": "field_present",
+                    "fields": ["customfield_10851"],
+                },
+                {
+                    "name": "has_delivery_owner",
+                    "type": "field_present",
+                    "fields": ["assignee"],
+                },
+                {
+                    "name": "has_sign_off",
+                    "type": "label_present",
+                    "ai_first_only": True,
+                    "labels": ["strat-creator-human-sign-off"],
+                },
+                {
+                    "name": "has_docs_impact",
+                    "type": "docs_impact",
+                    "docs_required_field": "customfield_10665",
+                    "documentation_component": "Documentation",
+                },
+                {
+                    "name": "has_fix_version",
+                    "type": "field_present",
+                    "fields": ["fixVersions"],
+                    "requires_field": "customfield_10855",
+                },
+            ]
+        },
     }
     cfg = tmp_path / "pipeline-settings.yaml"
     cfg.write_text(
@@ -179,7 +220,7 @@ class TestSummaryPrintDoesNotAbortRun:
             order.append("artifacts")
             return "/tmp/artifacts/run-data.json"
 
-        def fake_print_summary(_results):
+        def fake_print_summary(_results, _observed_keys=None):
             order.append("summary")
 
         with patch.object(qg, "verify_credentials"), patch.object(
@@ -232,7 +273,7 @@ class TestPersistentStreamFailure:
         cfg = _write_config(tmp_path)
         flaky = _BrokenStream(io.StringIO())
 
-        def break_and_raise(_results):
+        def break_and_raise(_results, _observed_keys=None):
             flaky.broken = True  # stdout stays broken from here on
             raise BlockingIOError(
                 11, "write could not complete without blocking"

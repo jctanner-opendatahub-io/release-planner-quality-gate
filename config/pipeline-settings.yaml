@@ -1,12 +1,13 @@
 # Release Quality Gate 1: Feature Definition of Ready for Planning
-# Aligns to FPDoR: https://redhat.atlassian.net/wiki/spaces/RHAI/pages/442958832
-# JQL discovery: planning Features in RHAISTRAT + AIPCC with Target Version
+# Aligns to the agreed seven-item FPDoR checklist.
+# JQL discovery: planning Features in RHAISTRAT + AIPCC with a Target Version
 # pointing at a release whose code freeze is still in the future (bare 3.*
-# names from config/release-calendar.json). Human sign-off is an AI First
-# hard check — not a discovery filter.
+# names from config/release-calendar.json), plus Features with a blank Target
+# Version so the missing field can be reported. Human sign-off is a hard check
+# for AI First Features — not a discovery filter.
 jql:
-  # Initiatives intentionally get the same Feature FPDoR hard checks
-  # (RICE, child Epics, docs, description criteria, …).
+  # Features remain in RHAISTRAT; engineering Epics and below may live in
+  # other projects and are not inspected by QG1.
   scopes:
     - project: RHAISTRAT
       issuetypes: [Feature, Initiative]
@@ -26,35 +27,82 @@ jql:
   # names; obsolete rhoai-3.x names are rejected).
   target_versions_from_calendar: true
   calendar_path: config/release-calendar.json
+  # Include Features with a blank Target Version so the has_target_version
+  # hard check can report the missing field instead of the Feature being
+  # silently skipped. Ignored when the calendar resolves no versions
+  # (that case still fails closed rather than scanning the backlog).
+  include_blank_target_version: true
+  # A Feature with no Target Version has not entered planning. It is still
+  # evaluated and its gap table posted, but QG1 applies no readiness label:
+  # unplanned is not the same as failed readiness.
+  observation_only_when_no_target_version: true
   # Do not list rp-qg1-pass here. Prior passes must be re-evaluated when
   # hard-check criteria change; fingerprint skip avoids redundant Jira writes.
   # Optional opt-out labels (e.g. rp-qg1-skip) may be listed if needed.
   skip_labels: []
   order_by: key ASC
 
-# RICE custom field IDs (Jira Prioritization tab)
-rice_fields:
-  reach: customfield_10862
-  impact: customfield_10836
-  confidence: customfield_10838
-  effort: customfield_10637
-  score: customfield_10864           # auto-calculated, read-only
-
-# Confidence dropdown option IDs
-confidence_options:
-  "100": "16144"
-  "75": "16145"
-  "50": "16146"
-
 # Quality gate labels
 labels:
   gate_pass: rp-qg1-pass
   gate_fail: rp-qg1-fail
+  # Retained for historical tickets. QG1 no longer applies this label.
   auto_rice: rp-qg1-auto-rice
 
 # Check definitions
 checks:
+  # Exactly seven active checks. Startup validation enforces this count.
   hard_checks:
+    - name: has_pm
+      type: field_present
+      fields:
+        - customfield_10469   # Product Manager
+
+    - name: has_target_version
+      type: field_present
+      fields:
+        - customfield_10855   # Target Version
+
+    - name: has_release_type
+      type: field_present
+      fields:
+        - customfield_10851   # Release Type
+
+    - name: has_delivery_owner
+      type: field_present
+      fields:
+        - assignee             # Assignee (Delivery Owner)
+
+    # Required for AI First Features (anything carrying a strat-creator-*
+    # label). Legacy Features evaluate N/A: they never carried this label,
+    # and requiring it retroactively would fail Features whose owners
+    # changed nothing. The label attests to requirements clarity,
+    # risks/assumptions, architectural alignment, acceptance criteria,
+    # components/cross-team impacts, and authorization to create Epics.
+    # QG1 does not inspect child Epics.
+    - name: has_sign_off
+      type: label_present
+      ai_first_only: true
+      labels:
+        - strat-creator-human-sign-off
+
+    - name: has_docs_impact
+      type: docs_impact
+      docs_required_field: customfield_10665   # Product Documentation Required
+      documentation_component: Documentation
+
+    - name: has_fix_version
+      type: field_present
+      fields:
+        - fixVersions          # Fix Version
+      # N/A until a Target Version exists: a Feature nobody has scheduled
+      # cannot be expected to carry a Fix Version.
+      requires_field: customfield_10855
+
+  # Retired 2026-12-02. These definitions are preserved for reference and
+  # potential future restoration, but are never instantiated, evaluated,
+  # scored, or allowed to invoke automation.
+  retired_hard_checks:
     - name: has_rice
       type: field_present
       fields:
@@ -69,21 +117,10 @@ checks:
       fields:
         - priority
 
-    - name: has_pm
+    - name: has_components
       type: field_present
       fields:
-        - customfield_10469   # Product Manager
-
-    - name: has_delivery_owner
-      type: field_present
-      fields:
-        - assignee             # Delivery Owner (FPDoR)
-
-    - name: has_sign_off
-      type: label_present
-      ai_first_only: true
-      labels:
-        - strat-creator-human-sign-off
+        - components
 
     - name: has_rubric_pass
       type: label_present
@@ -91,28 +128,6 @@ checks:
       labels:
         - strat-creator-rubric-pass
 
-    - name: has_components
-      type: field_present
-      fields:
-        - components
-
-    - name: has_release_type
-      type: field_present
-      fields:
-        - customfield_10851   # Release Type
-
-    - name: has_docs_impact
-      type: docs_impact
-      docs_required_field: customfield_10665   # Product Documentation Required
-      documentation_component: Documentation
-
-    - name: has_target_version
-      type: field_present
-      fields:
-        - customfield_10855   # Target Version
-
-    # Structural: ≥1 Epic with parent = this Feature in eng projects.
-    # epic-creator-auto-decomposed is not accepted as a substitute pass.
     - name: has_child_epics
       type: has_child_epics
       engineering_projects:
@@ -123,7 +138,6 @@ checks:
         - RHAI
         - RHELAI
 
-    # Description criteria (Org Pulse description-scanner + label/field shortcuts)
     - name: has_requirements_clarity
       type: description_criterion
       criterion: requirements_clarity
@@ -162,13 +176,23 @@ checks:
       accept_epic_creator_label: true
       accept_multi_eng_components: true
 
-# RICE scorer configuration
-rice_scorer:
-  timeout_seconds: 300
-  # Cap sequential Claude auto-RICE calls per batch (expanded discovery
-  # can leave hundreds of tickets without Reach). Remainder stay fail.
-  max_auto_fix: 25
-  calibration_jql: >-
-    project = RHAISTRAT
-    AND labels = "strat-creator-human-sign-off"
-    AND cf[10862] IS NOT EMPTY
+# Retired RICE support configuration. Preserved with has_rice for potential
+# restoration; the active gate does not read or invoke any of it.
+retired_rice_config:
+  fields:
+    reach: customfield_10862
+    impact: customfield_10836
+    confidence: customfield_10838
+    effort: customfield_10637
+    score: customfield_10864           # auto-calculated, read-only
+  confidence_options:
+    "100": "16144"
+    "75": "16145"
+    "50": "16146"
+  scorer:
+    timeout_seconds: 300
+    max_auto_fix: 25
+    calibration_jql: >-
+      project = RHAISTRAT
+      AND labels = "strat-creator-human-sign-off"
+      AND cf[10862] IS NOT EMPTY

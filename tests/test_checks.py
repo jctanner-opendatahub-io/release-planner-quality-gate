@@ -97,39 +97,71 @@ class TestComputeVerdict:
 
 
 class TestComputeFpdorScore:
-    def test_na_counts_as_pass_toward_seventeen(self):
+    def test_na_counts_as_pass_toward_seven(self):
         results = [
             CheckResult(name=f"c{i}", passed=True, details="ok")
-            for i in range(15)
+            for i in range(6)
         ] + [
             CheckResult(
                 name="has_sign_off", passed=True, details="N/A",
                 not_applicable=True,
             ),
-            CheckResult(
-                name="has_rubric_pass", passed=True, details="N/A",
-                not_applicable=True,
-            ),
         ]
         score = compute_fpdor_score(results)
-        assert score["passed_count"] == 17
+        assert score["passed_count"] == 7
         assert score["total_count"] == FPDOR_TOTAL_COUNT
-        assert score["na_count"] == 2
+        assert score["na_count"] == 1
         assert score["fail_count"] == 0
 
     def test_failures_do_not_count_as_passed(self):
         results = [
             CheckResult(name=f"c{i}", passed=True, details="ok")
-            for i in range(16)
+            for i in range(6)
         ] + [
-            CheckResult(name="has_rice", passed=False, details="missing"),
+            CheckResult(name="has_fix_version", passed=False, details="missing"),
         ]
         score = compute_fpdor_score(results)
-        assert score["passed_count"] == 16
+        assert score["passed_count"] == 6
         assert score["fail_count"] == 1
 
 
 # --- FieldPresentCheck ---
+
+class TestRequiredFieldDependency:
+    def _check(self):
+        return instantiate_checks([{
+            "name": "has_fix_version",
+            "type": "field_present",
+            "fields": ["fixVersions"],
+            "requires_field": "customfield_10855",
+        }])[0]
+
+    def test_na_when_required_field_missing(self):
+        result = self._check().evaluate({"fields": {}})
+        assert result.passed
+        assert result.not_applicable
+        assert "requires Target Version" in result.details
+
+    def test_fails_when_required_field_present_and_target_missing(self):
+        result = self._check().evaluate({
+            "fields": {"customfield_10855": [{"name": "3.7 GA RHOAI RELEASE"}]},
+        })
+        assert not result.passed
+        assert not result.not_applicable
+        assert "fixVersions" in result.details
+
+    def test_passes_when_both_present(self):
+        result = self._check().evaluate({
+            "fields": {
+                "customfield_10855": [{"name": "3.7 GA RHOAI RELEASE"}],
+                "fixVersions": [{"name": "3.7 GA RHOAI RELEASE"}],
+            },
+        })
+        assert result.passed
+        assert not result.not_applicable
+
+
+
 
 class TestFieldPresentCheck:
     def _make_config(self, fields, auto_fix=None):
@@ -831,209 +863,141 @@ This feature depends on Serving API v2 and is cross-team with Model Mesh.
         assert all(r.passed for r in results)
 
 
-# --- instantiate_checks with full config ---
+# --- instantiate_checks with the active seven-check config ---
 
-ALL_HARD_CHECKS = [
-    {
-        "name": "has_rice",
-        "type": "field_present",
-        "fields": [
-            "customfield_10862", "customfield_10836",
-            "customfield_10838", "customfield_10637",
-        ],
-        "auto_fix": "rice_scorer",
-    },
-    {"name": "has_priority", "type": "field_present", "fields": ["priority"]},
+ACTIVE_HARD_CHECKS = [
     {"name": "has_pm", "type": "field_present",
      "fields": ["customfield_10469"]},
+    {"name": "has_target_version", "type": "field_present",
+     "fields": ["customfield_10855"]},
+    {"name": "has_release_type", "type": "field_present",
+     "fields": ["customfield_10851"]},
     {"name": "has_delivery_owner", "type": "field_present",
      "fields": ["assignee"]},
     {"name": "has_sign_off", "type": "label_present",
      "ai_first_only": True,
      "labels": ["strat-creator-human-sign-off"]},
-    {"name": "has_rubric_pass", "type": "label_present",
-     "ai_first_only": True,
-     "labels": ["strat-creator-rubric-pass"]},
-    {"name": "has_components", "type": "field_present", "fields": ["components"]},
-    {"name": "has_release_type", "type": "field_present",
-     "fields": ["customfield_10851"]},
     {"name": "has_docs_impact", "type": "docs_impact",
      "docs_required_field": "customfield_10665",
      "documentation_component": "Documentation"},
-    {"name": "has_target_version", "type": "field_present",
-     "fields": ["customfield_10855"]},
-    {"name": "has_child_epics", "type": "has_child_epics",
-     "engineering_projects": [
-         "RHOAIENG", "RHAIENG", "AIPCC", "INFERENG", "RHAI", "RHELAI",
-     ]},
-    {"name": "has_requirements_clarity", "type": "description_criterion",
-     "criterion": "requirements_clarity",
-     "label_shortcuts": [
-         "strat-creator-rubric-pass", "strat-creator-human-sign-off",
-     ]},
-    {"name": "has_acceptance_criteria", "type": "description_criterion",
-     "criterion": "acceptance_criteria",
-     "label_shortcuts": ["strat-creator-rubric-pass"]},
-    {"name": "has_risks_assumptions", "type": "description_criterion",
-     "criterion": "risks_assumptions",
-     "label_shortcuts": [
-         "strat-creator-rubric-pass", "strat-creator-human-sign-off",
-     ]},
-    {"name": "has_architectural_alignment", "type": "description_criterion",
-     "criterion": "architectural_alignment",
-     "label_shortcuts": [
-         "strat-creator-rubric-pass", "strat-creator-human-sign-off",
-     ]},
-    {"name": "has_uxd_description", "type": "description_criterion",
-     "criterion": "uxd_description",
-     "accept_uxd_component": True},
-    {"name": "has_cross_team_deps", "type": "description_criterion",
-     "criterion": "cross_team_deps_language",
-     "accept_epic_creator_label": True,
-     "accept_multi_eng_components": True},
+    {"name": "has_fix_version", "type": "field_present",
+     "fields": ["fixVersions"],
+     "requires_field": "customfield_10855"},
 ]
 
 FULL_PASSING_ISSUE = {
     "key": "RHAISTRAT-100",
     "fields": {
-        "customfield_10862": 8,
-        "customfield_10836": 5,
-        "customfield_10838": {"id": "16144"},
-        "customfield_10637": 3,
-        "priority": {"name": "Critical"},
         "customfield_10469": {
             "accountId": "pm-1", "displayName": "Pat Product"},
         "assignee": {
             "accountId": "eng-1", "displayName": "Dev Owner"},
-        "labels": [
-            "strat-creator-human-sign-off",
-            "strat-creator-rubric-pass",
-        ],
-        "components": [
-            {"name": "Dashboard"},
-            {"name": "Serving"},
-            {"name": "UXD"},
-            {"name": "Documentation"},
-        ],
+        "labels": ["strat-creator-human-sign-off"],
+        "components": [{"name": "Documentation"}],
         "customfield_10851": {"value": "Tech Preview"},
         "customfield_10665": {"value": "Yes"},
-        "customfield_10855": [{"name": "3.5"}],
+        "customfield_10855": [{"name": "3.7 EA1 RHOAI RELEASE"}],
+        "fixVersions": [{"name": "3.7 EA1 RHOAI RELEASE"}],
     },
-    "_child_epics": [{"key": "RHOAIENG-999", "project": "RHOAIENG"}],
 }
-
 
 LEGACY_PASSING_ISSUE = {
     "key": "AIPCC-LEGACY",
     "fields": {
-        "customfield_10862": 8,
-        "customfield_10836": 5,
-        "customfield_10838": {"id": "16144"},
-        "customfield_10637": 3,
-        "priority": {"name": "Critical"},
-        "customfield_10469": {
-            "accountId": "pm-1", "displayName": "Pat Product"},
-        "assignee": {
-            "accountId": "eng-1", "displayName": "Dev Owner"},
-        "labels": [],
-        "components": [
-            {"name": "Dashboard"},
-            {"name": "Serving"},
-            {"name": "UXD"},
-            {"name": "Documentation"},
-        ],
-        "customfield_10851": {"value": "Tech Preview"},
-        "customfield_10665": {"value": "Yes"},
-        "customfield_10855": [{"name": "3.6 EA1 RHOAI RELEASE"}],
-        "description": """## Problem Statement\nOperators need a clearer way to manage model endpoints at scale.\n\n## Acceptance Criteria\n- Users can list endpoints\n- Users can filter by status\n\n## Risks and Assumptions\n- API may change upstream\n\n## Technical Approach\nEvent-driven control plane with documented ADR-12 boundaries.\n\nN/A – no UX for this API-only feature.\n\nThis feature depends on Serving API v2 and is cross-team with Model Mesh.\n""",
+        **FULL_PASSING_ISSUE["fields"],
+        "labels": ["strat-creator-human-sign-off"],
     },
-    "_child_epics": [{"key": "RHOAIENG-999", "project": "RHOAIENG"}],
 }
 
 
 class TestInstantiateChecks:
-    def test_pipeline_settings_checks(self):
-        """Instantiate the full hard_checks config from pipeline-settings."""
-        configs = [
-            {
-                "name": "has_rice",
-                "type": "field_present",
-                "fields": [
-                    "customfield_10862", "customfield_10836",
-                    "customfield_10838", "customfield_10637",
-                ],
-                "auto_fix": "rice_scorer",
-            },
-            {
-                "name": "has_priority",
-                "type": "field_present",
-                "fields": ["priority"],
-            },
-            {
-                "name": "has_sign_off",
-                "type": "label_present",
-                "labels": ["strat-creator-human-sign-off"],
-            },
+    def test_active_check_set_instantiates(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        assert [c.name for c in checks] == [
+            "has_pm", "has_target_version", "has_release_type",
+            "has_delivery_owner", "has_sign_off", "has_docs_impact",
+            "has_fix_version",
         ]
-        checks = instantiate_checks(configs)
-        assert len(checks) == 3
-        assert checks[0].name == "has_rice"
-        assert checks[1].name == "has_priority"
-        assert checks[2].name == "has_sign_off"
 
     def test_full_pass_scenario(self):
-        """Issue with all required fields passes all hard checks."""
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         results = [c.evaluate(FULL_PASSING_ISSUE) for c in checks]
-        assert len(results) == 17
+        assert len(results) == 7
         assert compute_verdict(results) == "pass"
         assert all(r.passed for r in results)
 
-    def test_missing_child_epics_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
-        issue = {**FULL_PASSING_ISSUE, "_child_epics": []}
+    def test_legacy_feature_sign_off_is_not_applicable(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        issue = {
+            "key": "AIPCC-LEGACY",
+            "fields": {
+                **LEGACY_PASSING_ISSUE["fields"],
+                "labels": [],
+            },
+        }
+        results = [c.evaluate(issue) for c in checks]
+        sign_off = [r for r in results if r.name == "has_sign_off"][0]
+        assert sign_off.passed
+        assert sign_off.not_applicable
+        assert compute_verdict(results) == "pass"
+
+    def test_ai_first_feature_requires_sign_off_label(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        issue = {
+            "key": "RHAISTRAT-200",
+            "fields": {
+                **LEGACY_PASSING_ISSUE["fields"],
+                "labels": ["strat-creator-draft"],
+            },
+        }
         results = [c.evaluate(issue) for c in checks]
         assert compute_verdict(results) == "fail"
-        child = [r for r in results if r.name == "has_child_epics"][0]
-        assert not child.passed
+        sign_off = [r for r in results if r.name == "has_sign_off"][0]
+        assert not sign_off.passed
+        assert not sign_off.not_applicable
 
-    def test_missing_rice_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
-        issue = {**FULL_PASSING_ISSUE, "fields": {
-            **FULL_PASSING_ISSUE["fields"],
-            "customfield_10862": None,
-            "customfield_10836": None,
-            "customfield_10838": None,
-            "customfield_10637": None,
-        }}
-        results = [c.evaluate(issue) for c in checks]
-        assert compute_verdict(results) == "fail"
-        rice_result = [r for r in results if r.name == "has_rice"][0]
-        assert not rice_result.passed
-        assert rice_result.auto_fixable
-
-    def test_missing_priority_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+    def test_missing_fix_version_fails(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
-            if k != "priority"
+            if k != "fixVersions"
         }}
         results = [c.evaluate(issue) for c in checks]
+        fix = [r for r in results if r.name == "has_fix_version"][0]
+        assert not fix.passed
         assert compute_verdict(results) == "fail"
 
-    def test_missing_components_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+    def test_target_version_does_not_satisfy_fix_version(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             **FULL_PASSING_ISSUE["fields"],
-            "components": [],
+            "fixVersions": [],
         }}
         results = [c.evaluate(issue) for c in checks]
         assert compute_verdict(results) == "fail"
-        comp = [r for r in results if r.name == "has_components"][0]
-        assert not comp.passed
+        fix = [r for r in results if r.name == "has_fix_version"][0]
+        assert not fix.passed
+
+    def test_missing_pm_fails(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        issue = {**FULL_PASSING_ISSUE, "fields": {
+            k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
+            if k != "customfield_10469"
+        }}
+        results = [c.evaluate(issue) for c in checks]
+        assert compute_verdict(results) == "fail"
+
+    def test_missing_assignee_fails(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        issue = {**FULL_PASSING_ISSUE, "fields": {
+            k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
+            if k != "assignee"
+        }}
+        results = [c.evaluate(issue) for c in checks]
+        assert compute_verdict(results) == "fail"
 
     def test_missing_release_type_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
             if k != "customfield_10851"
@@ -1042,7 +1006,7 @@ class TestInstantiateChecks:
         assert compute_verdict(results) == "fail"
 
     def test_missing_docs_impact_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
             if k != "customfield_10665"
@@ -1050,41 +1014,19 @@ class TestInstantiateChecks:
         results = [c.evaluate(issue) for c in checks]
         assert compute_verdict(results) == "fail"
 
-    def test_missing_rubric_pass_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+    def test_docs_yes_requires_documentation_component(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             **FULL_PASSING_ISSUE["fields"],
-            "labels": ["strat-creator-human-sign-off"],
+            "components": [{"name": "Dashboard"}],
         }}
         results = [c.evaluate(issue) for c in checks]
+        docs = [r for r in results if r.name == "has_docs_impact"][0]
+        assert not docs.passed
         assert compute_verdict(results) == "fail"
-        rubric = [r for r in results if r.name == "has_rubric_pass"][0]
-        assert not rubric.passed
-
-    def test_missing_pm_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
-        issue = {**FULL_PASSING_ISSUE, "fields": {
-            k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
-            if k != "customfield_10469"
-        }}
-        results = [c.evaluate(issue) for c in checks]
-        assert compute_verdict(results) == "fail"
-        pm = [r for r in results if r.name == "has_pm"][0]
-        assert not pm.passed
-
-    def test_missing_delivery_owner_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
-        issue = {**FULL_PASSING_ISSUE, "fields": {
-            k: v for k, v in FULL_PASSING_ISSUE["fields"].items()
-            if k != "assignee"
-        }}
-        results = [c.evaluate(issue) for c in checks]
-        assert compute_verdict(results) == "fail"
-        owner = [r for r in results if r.name == "has_delivery_owner"][0]
-        assert not owner.passed
 
     def test_missing_target_version_fails(self):
-        checks = instantiate_checks(ALL_HARD_CHECKS)
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {**FULL_PASSING_ISSUE, "fields": {
             **FULL_PASSING_ISSUE["fields"],
             "customfield_10855": [],
@@ -1092,15 +1034,11 @@ class TestInstantiateChecks:
         results = [c.evaluate(issue) for c in checks]
         assert compute_verdict(results) == "fail"
 
-    def test_legacy_full_pass_matches_org_pulse_seventeen(self):
-        """Legacy fixture: sign-off/rubric N/A; description criteria evaluated."""
-        checks = instantiate_checks(ALL_HARD_CHECKS)
-        results = [c.evaluate(LEGACY_PASSING_ISSUE) for c in checks]
-        assert len(results) == FPDOR_TOTAL_COUNT
-        assert compute_verdict(results) == "pass"
+    def test_score_is_out_of_seven(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        results = [c.evaluate(FULL_PASSING_ISSUE) for c in checks]
         score = compute_fpdor_score(results)
-        assert score["passed_count"] == 17
-        assert score["na_count"] == 2
+        assert score["passed_count"] == 7
+        assert score["total_count"] == 7
+        assert score["na_count"] == 0
         assert score["fail_count"] == 0
-        na_names = {r.name for r in results if r.not_applicable}
-        assert na_names == {"has_sign_off", "has_rubric_pass"}

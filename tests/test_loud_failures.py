@@ -37,7 +37,9 @@ def _write_config(tmp_path, calendar_path=None, target_versions=None):
             "gate_fail": "rp-qg1-fail",
             "auto_rice": "rp-qg1-auto-rice",
         },
-        "checks": {"hard_checks": []},
+        "checks": {
+            "hard_checks": qg.load_config()["checks"]["hard_checks"],
+        },
     }
     if target_versions is not None:
         settings["jql"]["target_versions"] = target_versions

@@ -25,6 +25,7 @@ def generate_run_report(run_data: dict) -> dict:
 
     passed = []
     failed = []
+    incomplete = []
     errored = []
     for issue in run_data.get("issues", []):
         entry = {
@@ -37,7 +38,9 @@ def generate_run_report(run_data: dict) -> dict:
                 "details": check_data["details"],
             }
 
-        if issue["verdict"] == "pass":
+        if issue.get("observed_only"):
+            incomplete.append(entry)
+        elif issue["verdict"] == "pass":
             passed.append(entry)
         elif issue["verdict"] == "error":
             errored.append(entry)
@@ -46,6 +49,8 @@ def generate_run_report(run_data: dict) -> dict:
 
     if failed:
         report["failed_issues"] = failed
+    if incomplete:
+        report["incomplete_issues"] = incomplete
     if errored:
         report["error_issues"] = errored
     if passed:

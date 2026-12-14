@@ -3,7 +3,8 @@ name: rice-score
 description: >-
   Research a RHAISTRAT Feature ticket and recommend RICE scores (Reach, Impact,
   Confidence, Effort). Read-only — outputs structured recommendations for the
-  Python orchestrator to write to Jira. Used headlessly by quality_gate.py.
+  Python orchestrator to write to Jira. Not currently invoked by
+  quality_gate.py — RICE auto-fix was retired from QG1.
 ---
 
 # RICE Scoring for Release Quality Gate

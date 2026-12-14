@@ -32,8 +32,8 @@ def test_sort_checks_by_importance_descending():
     names = [r.name for r in sort_checks_for_display(results)]
     assert names == [
         "has_child_epics",
-        "has_priority",
         "has_sign_off",
+        "has_priority",
         "has_uxd_description",
     ]
 
@@ -46,7 +46,7 @@ def test_sort_checks_importance_within_failed():
     ]
     names = [r.name for r in sort_checks_for_display(results)]
     assert names == [
-        "has_child_epics",
         "has_docs_impact",
+        "has_child_epics",
         "has_uxd_description",
     ]

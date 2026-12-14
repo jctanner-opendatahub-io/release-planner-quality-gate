@@ -59,16 +59,15 @@ def instantiate_checks(check_configs: list[dict]) -> list[BaseCheck]:
     return checks
 
 
-FPDOR_TOTAL_COUNT = 17
+FPDOR_TOTAL_COUNT = 7
 
 
 def compute_fpdor_score(check_results: list[CheckResult]) -> dict:
-    """Org Pulse–aligned FPDoR score for gate comments and artifacts.
+    """Fixed seven-item FPDoR score for gate comments and artifacts.
 
-    Always uses a fixed denominator of 17. Items marked ``not_applicable``
-    have ``passed=True`` and count toward ``passed_count`` (same as Org Pulse
-    ``state: 'not-applicable'``). Only real failures (``passed=False`` and
-    not N/A, not infra error) increment ``fail_count``.
+    Items marked ``not_applicable`` have ``passed=True`` and count toward
+    ``passed_count``. Only real failures (``passed=False`` and not N/A, not
+    infra error) increment ``fail_count``.
     """
     passed_count = sum(1 for r in check_results if r.passed)
     na_count = sum(1 for r in check_results if r.not_applicable)

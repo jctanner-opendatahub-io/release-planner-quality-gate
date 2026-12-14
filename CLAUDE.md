@@ -1,102 +1,66 @@
 # Release Planner Quality Gate
 
-Release Quality Gate 1: Feature Definition of Ready for Planning. Validates planning
-Features in RHAISTRAT and AIPCC (plus RHAISTRAT Initiatives) against FPDoR Phase 1
-before they are considered ready for release planning.
+QG1 validates planning Features and RHAISTRAT Initiatives against a fixed
+seven-item Definition of Ready checklist.
+
+## Active checklist
+
+1. Product Manager (`customfield_10469`)
+2. Target Version (`customfield_10855`)
+3. Release Type (`customfield_10851`)
+4. Assignee / Delivery Owner (`assignee`)
+5. Feature Human Signoff (`strat-creator-human-sign-off`)
+6. Product Documentation Required (`customfield_10665`; if Yes, `Documentation`
+   component required)
+7. Fix Version (`fixVersions`)
+
+Feature Human Signoff is required for AI First Features and N/A for Legacy Features. The label authorizes Epic
+Creator and attests to the underlying readiness confirmations. QG1 does not
+inspect child Epics.
+
+## Configuration
+
+`config/pipeline-settings.yaml` contains:
+
+- `checks.hard_checks`: exactly seven active checks.
+- `checks.retired_hard_checks`: eleven preserved but inactive definitions.
+- `retired_rice_config`: preserved RICE settings, not read by QG1.
+
+`validate_active_checks()` enforces the exact active set and count at startup.
 
 ## Architecture
 
-"Agents analyze, scripts decide" — Python orchestrator handles deterministic logic (JQL, field
-checks, description scanning via `description_signals.py`, verdicts, labels). Claude Code is
-used on the gate write path only for RICE generation (`/rice-score` → `rice_invoker.py`).
-Description FPDoR criteria use the Org Pulse scanner + label/field shortcuts — **no Claude in
-CI**.
+Python handles discovery, field/label checks, verdicts, labels, comments, and
+artifacts. QG1 no longer invokes Claude or any RICE skill.
 
-Discovery population: `(RHAISTRAT ∧ Feature|Initiative) ∨ (AIPCC ∧ Feature)`.
-Target Versions are calendar events whose own `codeFreeze` is still future
-(not `planningFreeze` — Features stay release candidates until code freeze,
-so QG1 must keep checking them after planning freeze). Expanded to picklist
-names like `3.6 EA1 RHOAI RELEASE` (not `rhoai-3.x`); empty resolution
-fail-closes. Auto-RICE is capped via `rice_scorer.max_auto_fix`. Excludes
-Closed/Resolved/Cancelled.
-Human sign-off is not a discovery filter. Initiatives use the same Feature FPDoR checks.
+Discovery population:
 
-## Execution Modes
+```text
+(RHAISTRAT Feature/Initiative) OR (AIPCC Feature)
+```
+
+Target Versions come from future code-freeze events in
+`config/release-calendar.json` and expand to RHOAI/RHAII/RHELAI names.
+
+## Execution
 
 ```bash
-# Single issue (testing)
 python scripts/quality_gate.py --issue RHAISTRAT-1745
 python scripts/quality_gate.py --issue RHAISTRAT-1745 --dry-run
-
-# Batch (pipeline)
 python scripts/quality_gate.py
 python scripts/quality_gate.py --dry-run
 ```
 
-`--dry-run`: Claude generates RICE recommendations locally, but NOTHING is written to Jira
-(no fields, no comments, no labels). Full run writes RICE + gate labels.
-
-## Jira Integration
-
-Uses `scripts/jira_utils.py` (copied from strat-creator). Requires env vars:
-- `JIRA_SERVER` — e.g. https://redhat.atlassian.net
-- `JIRA_USER` — Jira email
-- `JIRA_TOKEN` — API token
-
-## Hard Checks
-
-**17 items always; N/A counts as pass; only real failures block `rp-qg1-pass`.** Gate comments
-and `run-data.json` include `Score: X/17 (Y N/A, Z FAIL)`. See `docs/ORG-PULSE-ALIGNMENT.md`
-for Org Pulse parity notes.
-
-FPDoR hard checks (all applicable checks must pass for `rp-qg1-pass`):
-
-| Check | What It Validates |
-|-------|-------------------|
-| `has_rice` | All 4 RICE fields present |
-| `has_priority` | Priority set |
-| `has_pm` | Product Manager (`customfield_10469`) |
-| `has_delivery_owner` | Assignee (Delivery Owner) |
-| `has_sign_off` | AI First only: `strat-creator-human-sign-off` (N/A for Legacy) |
-| `has_rubric_pass` | AI First only: `strat-creator-rubric-pass` (N/A for Legacy) |
-| `has_components` | At least one component |
-| `has_release_type` | Release Type (`customfield_10851`) |
-| `has_docs_impact` | Docs Required set; if Yes, Documentation component |
-| `has_target_version` | Target Version (`customfield_10855`) — planning intent, not Fix Version |
-| `has_child_epics` | ≥1 child Epic (`parent` = Feature) in RHOAIENG/RHAIENG/AIPCC/INFERENG/RHAI/RHELAI |
-| `has_requirements_clarity` | Description signals or strat-creator label shortcuts |
-| `has_acceptance_criteria` | Description AC signals or `strat-creator-rubric-pass` |
-| `has_risks_assumptions` | Description risk signals or label shortcuts |
-| `has_architectural_alignment` | Architecture / “not required” / N/A (or label shortcuts) |
-| `has_uxd_description` | UXD component or “N/A – no UX”; else N/A |
-| `has_cross_team_deps` | ≥2 eng components, dep language, or epic-creator label |
-
-Description checks are deterministic (`scripts/description_signals.py`). Failures write
-`rp-qg1-fail` like other content checks. Fingerprints hash fail/na/error status only — not
-free-text evidence — so wording changes do not churn Jira comments.
-
-AI First = any `strat-creator-*` label present. Legacy Features skip sign-off/rubric (N/A).
-
-## RICE Custom Fields
-
-| Field | ID | Type |
-|-------|-----|------|
-| Reach | customfield_10862 | number (1,3,5,8,13) |
-| Impact | customfield_10836 | number (1,3,5,8,13) |
-| Confidence | customfield_10838 | dropdown (option IDs: 16144=100%, 16145=75%, 16146=50%) |
-| Effort | customfield_10637 | number (1,2,3,5,8,13) |
-| RICE Score | customfield_10864 | auto-calculated, never set manually |
-| Target Version | customfield_10855 | version(s) — planning intent (QG1 hard check) |
+Requires `JIRA_SERVER`, `JIRA_USER`, and `JIRA_TOKEN`.
 
 ## Labels
 
-| Label | Meaning |
-|-------|---------|
-| `rp-qg1-pass` | Passed Gate 1 (applicable FPDoR checks — 17/17 with N/A counting as pass) |
-| `rp-qg1-fail` | Failed Gate 1 |
-| `rp-qg1-auto-rice` | RICE was auto-generated by Claude |
+- `rp-qg1-pass` — all seven checks pass.
+- `rp-qg1-fail` — at least one active check fails.
+- `rp-qg1-auto-rice` — retained only for historical tickets; QG1 no longer
+  applies it.
 
 ## Testing
 
-Run `make test` after every code change. Use `make test-unit` for script-only changes,
-`make test-integration` for Jira-touching changes (uses jira-emulator).
+Run `make test`. Use `make test-unit` for script-only changes and
+`make test-integration` for Jira-touching changes.

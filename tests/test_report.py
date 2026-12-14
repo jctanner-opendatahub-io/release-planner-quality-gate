@@ -160,3 +160,31 @@ class TestWriteReports:
         json_path, yaml_path = write_reports(SAMPLE_RUN_DATA, out)
         assert os.path.exists(json_path)
         assert os.path.exists(yaml_path)
+
+
+def test_observation_only_issues_are_incomplete_not_failed():
+    run_data = {
+        "generated_at": "2026-12-14T00:00:00+00:00",
+        "dry_run": True,
+        "mode": "batch",
+        "summary": {"total": 1, "pass": 0, "fail": 0, "incomplete": 1,
+                    "error": 0},
+        "issues": [
+            {
+                "key": "RHAISTRAT-9",
+                "verdict": "fail",
+                "result": "incomplete",
+                "observed_only": True,
+                "checks": {
+                    "has_target_version": {
+                        "passed": False,
+                        "details": "Missing fields: Target Version",
+                    },
+                },
+            },
+        ],
+    }
+    report = generate_run_report(run_data)
+    assert "incomplete_issues" in report
+    assert [i["key"] for i in report["incomplete_issues"]] == ["RHAISTRAT-9"]
+    assert "failed_issues" not in report

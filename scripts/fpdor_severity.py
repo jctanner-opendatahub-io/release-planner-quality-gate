@@ -20,25 +20,28 @@ SEVERITY_LABEL = {
 }
 
 # QG1 check name → (severity tier, stable order within tier).
-# Maps to Org Pulse Confluence item names; has_rubric_pass ≈ Source RFE tier.
+# The seven active checks are all mandatory and displayed in checklist order.
+# Retired entries remain mapped for reference if implementation is restored.
 FPDOR_CHECK_SEVERITY = {
-    "has_components": ("critical", 1),
-    "has_child_epics": ("critical", 2),
-    "has_target_version": ("critical", 3),
+    "has_pm": ("critical", 1),
+    "has_target_version": ("critical", 2),
+    "has_release_type": ("critical", 3),
     "has_delivery_owner": ("critical", 4),
-    "has_release_type": ("high", 5),
-    "has_priority": ("high", 6),
-    "has_rice": ("high", 7),
-    "has_docs_impact": ("high", 8),
-    "has_cross_team_deps": ("medium", 9),
-    "has_pm": ("medium", 10),
-    "has_sign_off": ("medium", 11),
-    "has_requirements_clarity": ("medium", 12),
-    "has_acceptance_criteria": ("medium", 13),
-    "has_risks_assumptions": ("medium", 14),
-    "has_architectural_alignment": ("medium", 15),
-    "has_rubric_pass": ("soft", 16),
-    "has_uxd_description": ("soft", 17),
+    "has_sign_off": ("critical", 5),
+    "has_docs_impact": ("critical", 6),
+    "has_fix_version": ("critical", 7),
+    # Retired
+    "has_components": ("critical", 8),
+    "has_child_epics": ("critical", 9),
+    "has_priority": ("high", 10),
+    "has_rice": ("high", 11),
+    "has_cross_team_deps": ("medium", 12),
+    "has_requirements_clarity": ("medium", 13),
+    "has_acceptance_criteria": ("medium", 14),
+    "has_risks_assumptions": ("medium", 15),
+    "has_architectural_alignment": ("medium", 16),
+    "has_rubric_pass": ("soft", 17),
+    "has_uxd_description": ("soft", 18),
 }
 
 
