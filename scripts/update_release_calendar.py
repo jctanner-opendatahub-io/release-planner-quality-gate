@@ -476,6 +476,15 @@ def extract_events(tasks: list[dict], product_line: str) -> dict[tuple[str, str]
             kind = "releaseDate"
             version, event = release.group("version"), release.group("event").upper()
         else:
+            if "jira-sync" in flags:
+                # A jira-sync row that matches neither pattern is how the
+                # [SUMMIT] release date was silently lost — surface it so
+                # the next naming deviation is visible in the sync output.
+                print(
+                    f"  note: unrecognized jira-sync row: {name[:80]!r} "
+                    "— its dates are NOT synced; extend the row patterns "
+                    "if this is a real milestone",
+                    file=sys.stderr)
             continue
 
         task_date = _task_date(task)

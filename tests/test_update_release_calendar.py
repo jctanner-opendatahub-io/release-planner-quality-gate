@@ -667,3 +667,16 @@ def test_main_reads_existing_calendar_before_network(monkeypatch, tmp_path):
     calendar_path.write_text("{not json", encoding="utf-8")
     with pytest.raises(ProductPagesError, match="not valid JSON"):
         upd.main(["--calendar", str(calendar_path), "--releases", "rhai-3.7"])
+
+
+def test_extract_events_warns_on_unrecognized_jira_sync_rows(capsys):
+    # The [SUMMIT] release date was lost exactly this way; a jira-sync row
+    # that matches neither pattern must be visible in the sync output.
+    tasks = [
+        task("3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA", "2027-05-26",
+             flags=["ga", "jira-sync"], level=0),
+    ]
+    events = extract_events(tasks, "RHOAI")
+    assert events == {}
+    err = capsys.readouterr().err
+    assert "unrecognized jira-sync row" in err

@@ -34,6 +34,7 @@ from scripts.jira_utils import (
     markdown_to_adf,
     fetch_child_epics_by_parent,
     api_call,
+    api_call_with_retry,
     DEFAULT_ENGINEERING_PROJECTS,
 )
 from scripts.checks.hard_checks import (
@@ -121,42 +122,43 @@ def _configured_projects(jql_cfg: dict) -> list:
     return [jql_cfg["project"]] if jql_cfg.get("project") else []
 
 
-def _extract_version_names(rows) -> set[str]:
-    """Name strings from a list of version dicts."""
-    names: set[str] = set()
+def _extract_versions(rows) -> dict[str, dict]:
+    """Map name -> version dict for well-formed rows; others skipped."""
+    out: dict[str, dict] = {}
     for version in rows or []:
         if isinstance(version, dict):
             name = str(version.get("name") or "").strip()
             if name:
-                names.add(name)
-    return names
+                out[name] = version
+    return out
 
 
-def _fetch_project_version_names_one(server, user, token, project) -> set[str]:
-    """Version names for one project, from the versions endpoint.
+def _fetch_project_versions_one(server, user, token, project) -> dict[str, dict]:
+    """Version dicts for one project, from the versions endpoint.
 
-    ``GET /rest/api/3/project/{key}/versions`` returns every version of the
-    project. Jira Cloud serves it as a plain JSON array on this instance
-    (verified live against a 225-version project) but may serve the paged
-    shape (``values`` / ``maxResults`` / ``isLast``) elsewhere; both are
-    handled. Single attempt, no retry loop: reconciliation is advisory and
-    degrades gracefully upstream.
+    ``GET /rest/api/3/project/{key}/versions`` returns every version of
+    the project. Jira Cloud serves it as a plain JSON array on this
+    instance (verified live against a 225-version project) but may serve
+    the paged shape (``values`` / ``maxResults`` / ``isLast``) elsewhere;
+    both are handled. Uses ``api_call_with_retry`` so a transient 429/5xx
+    does not silently skip validation for a night.
     """
-    collected: set[str] = set()
+    collected: dict[str, dict] = {}
     start_at = 0
     first = True
     while True:
         path = f"/project/{project}/versions"
         if not first:
             path += f"?startAt={start_at}&maxResults=50"
-        payload = api_call(server, path, user, token)
+        payload = api_call_with_retry(server, path, user, token)
         first = False
         if isinstance(payload, list):
             # Plain-array shape: the complete list in one response.
-            return collected | _extract_version_names(payload)
+            collected.update(_extract_versions(payload))
+            return collected
         if isinstance(payload, dict) and "values" in payload:
             values = payload.get("values") or []
-            collected |= _extract_version_names(values)
+            collected.update(_extract_versions(values))
             page_size = payload.get("maxResults") or 50
             if payload.get("isLast") or len(values) < page_size:
                 return collected
@@ -168,104 +170,179 @@ def _fetch_project_version_names_one(server, user, token, project) -> set[str]:
         )
 
 
-def fetch_project_version_names(server, user, token, projects):
-    """Names of every Target Version picklist across the given projects.
+def fetch_project_versions(server, user, token, projects):
+    """Map name -> version dict across the given projects.
 
-    Prefers the versions endpoint (complete on Jira Cloud); when it is not
-    implemented (jira-emulator), falls back to the versions embedded in the
-    project payload. Single attempt per call, no retry loop: reconciliation
-    is advisory and degrades gracefully to the calendar-expanded names when
-    this fails.
+    Prefers the versions endpoint (complete on Jira Cloud); when it is
+    not implemented (jira-emulator), falls back to the versions embedded
+    in the project payload. A payload without a ``versions`` key is a
+    fetch error (raising, so the caller degrades), never an empty
+    inventory: treating a shape change as "project has no picklists"
+    would falsely drop every name.
     """
-    names: set[str] = set()
+    versions: dict[str, dict] = {}
     for project in projects:
         try:
-            names |= _fetch_project_version_names_one(
-                server, user, token, project)
+            versions.update(_fetch_project_versions_one(
+                server, user, token, project))
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
-            payload = api_call(server, f"/project/{project}", user, token)
-            names |= _extract_version_names(
-                (payload or {}).get("versions"))
-    return names
+            payload = api_call_with_retry(
+                server, f"/project/{project}", user, token)
+            if not isinstance(payload, dict) or "versions" not in payload:
+                raise ValueError(
+                    f"project payload for {project} has no 'versions' "
+                    "key — cannot validate Target Version names")
+            versions.update(_extract_versions(payload.get("versions")))
+    return versions
 
 
-def reconcile_target_versions(server, user, token, config, constructed):
+# Picklist naming convention: "3.8 EA1 RHOAI RELEASE", optionally with a
+# trailing bracket tag ("3.8 GA RHOAI RELEASE - [SUMMIT]"). [Fast-N]
+# RHAII trains are deliberately out of scope (own schedule, no calendar
+# EA/GA shape).
+_PICKLIST_NAME_RE = re.compile(
+    r"^(\d+\.\d+)\s+\S.*RELEASE(?:\s+-\s+\[[^\]]+\])?$", re.IGNORECASE
+)
+
+
+def _warn_uncovered_picklists(available, constructed):
+    """Reverse-coverage: Jira picklists the calendar window does not cover.
+
+    The near-expiry warning fires only when the calendar runs dry; the
+    failure class that actually bit (99 3.8-targeted Features dark while
+    the calendar was still valid until 2027-01-29) starts when Jira gains
+    next-cycle picklists that the calendar has no events for. Warn on
+    unreleased, non-archived picklists naming a cycle no in-window
+    calendar event covers.
+    """
+    covered = {name.split()[0] for name in constructed}
+    uncovered = sorted(
+        name for name, version in available.items()
+        if not version.get("released") and not version.get("archived")
+        and (match := _PICKLIST_NAME_RE.match(name))
+        and match.group(1) not in covered
+    )
+    if uncovered:
+        _eprint(
+            "WARNING: Jira has unreleased Target Version picklists for "
+            "cycle(s) the release calendar does not cover: "
+            f"{', '.join(uncovered)}. Issues targeting them are invisible "
+            "to QG1 — run scripts/update_release_calendar.py and commit "
+            "the refreshed calendar."
+        )
+
+
+def reconcile_target_versions(server, user, token, config, constructed,
+                              project_filter=None):
     """Validate calendar-expanded Target Version names against Jira.
 
     Jira silently ignores unknown version names in a ``cf[...] IN (...)``
     clause, so a picklist rename darkens discovery without any error —
-    the same failure class as strat-creator #128 (fixed there by deriving
-    versions from the API instead of quoting names). Product Pages named
-    the 3.8 GA RHOAI picklist ``3.8 GA RHOAI RELEASE - [SUMMIT]``, so the
-    calendar-expanded ``3.8 GA RHOAI RELEASE`` matches nothing and 63
-    3.8-targeted Features would be invisible again.
+    the same failure class strat-creator issue #128 / PR #130 fixed by
+    deriving versions from the API instead of quoting names. Product
+    Pages named the 3.8 GA RHOAI picklist ``3.8 GA RHOAI RELEASE -
+    [SUMMIT]``, so the calendar-expanded ``3.8 GA RHOAI RELEASE`` matches
+    nothing and 59 3.8-targeted Features would be invisible again.
 
     For each constructed name:
 
     - kept as-is when Jira has that exact picklist;
-    - replaced by the existing Jira picklists that extend it with a
-      suffix (``name + " "`` prefix match) when the exact name is
-      missing;
+    - augmented with the Jira picklists that extend it with the bracket
+      tag suffix ``name + " - [...]"`` (both are kept when they coexist,
+      so issues holding either spelling stay discoverable);
     - dropped (with a loud warning) when nothing matches, because the
       never-matching name contributes nothing but silence.
 
+    Also warns (reverse-coverage) when Jira holds unreleased picklists
+    for cycles the calendar does not cover.
+
     Never raises: any fetch failure degrades to the constructed names
-    (today's behavior) with a warning. The explicit ``target_versions``
-    override is kept literal — it is the emergency scope-narrowing
-    control.
+    (the pre-reconciliation behavior) with a warning. The explicit
+    ``target_versions`` override is kept literal — it is the emergency
+    scope-narrowing control.
+
+    Returns ``(reconciled_names, info)`` where ``info`` carries the
+    counts and deltas for the run artifact.
     """
     constructed = list(constructed or [])
+    info = {
+        "constructed": len(constructed), "resolved": 0,
+        "substituted": [], "dropped": [], "degraded": False,
+        "available": None,
+    }
     if not constructed:
-        return constructed
+        return constructed, info
     jql_cfg = config.get("jql") or {}
     if jql_cfg.get("target_versions"):
-        return constructed
+        info["resolved"] = len(constructed)
+        return constructed, info
     projects = _configured_projects(jql_cfg)
+    if project_filter:
+        projects = [p for p in projects if p == project_filter]
     if not projects:
-        return constructed
+        info["resolved"] = len(constructed)
+        return constructed, info
     try:
-        available = fetch_project_version_names(server, user, token, projects)
+        available = fetch_project_versions(server, user, token, projects)
     except Exception as exc:  # noqa: BLE001 — advisory, never blocks discovery
+        info["degraded"] = True
         _eprint(
             "WARNING: could not list Jira Target Version picklists "
             f"({type(exc).__name__}: {exc}); using calendar-expanded "
             "names without validation."
         )
-        return constructed
+        return constructed, info
+    # Archived picklists are never the intended live target of an
+    # in-window calendar event, and keeping them would let a renamed-
+    # then-archived old name silently suppress its replacement.
+    available = {
+        name: version for name, version in available.items()
+        if not version.get("archived")
+    }
     if not available:
+        info["degraded"] = True
         _eprint(
             "WARNING: Jira reported no Target Version picklists for "
             f"{', '.join(projects)}; using calendar-expanded names "
             "without validation."
         )
-        return constructed
+        return constructed, info
+    info["available"] = len(available)
 
+    constructed_set = set(constructed)
     reconciled: list[str] = []
     seen: set[str] = set()
     for name in constructed:
+        candidates = []
         if name in available:
-            candidates = [name]
-        else:
-            candidates = sorted(
-                v for v in available if v.startswith(f"{name} "))
-            if candidates:
-                _eprint(
-                    f"NOTE: Jira has no picklist {name!r}; substituting "
-                    f"existing variant(s): {', '.join(candidates)}."
-                )
-            else:
-                _eprint(
-                    f"WARNING: no Jira Target Version matches {name!r} "
-                    "— dropping it from discovery (Jira silently ignores "
-                    "unknown names in the JQL IN clause)."
-                )
+            candidates.append(name)
+        variants = sorted(
+            v for v in available
+            if v.startswith(f"{name} - [") and v != name)
+        if variants:
+            _eprint(
+                f"NOTE: including Jira picklist variant(s) of {name!r}: "
+                f"{', '.join(variants)}."
+            )
+            candidates.extend(variants)
+        if not candidates:
+            _eprint(
+                f"WARNING: no Jira Target Version matches {name!r} "
+                "— dropping it from discovery (Jira silently ignores "
+                "unknown names in the JQL IN clause)."
+            )
+            info["dropped"].append(name)
+            continue
         for candidate in candidates:
             if candidate not in seen:
                 seen.add(candidate)
                 reconciled.append(candidate)
-    return reconciled
+    info["resolved"] = len(reconciled)
+    info["substituted"] = [n for n in reconciled if n not in constructed_set]
+    _warn_uncovered_picklists(available, constructed)
+    return reconciled, info
 
 
 def _target_version_clause(jql_cfg: dict, versions: list):
@@ -979,11 +1056,14 @@ def _checklist_marker(config):
 
 
 def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None,
-                   observed_keys=None):
+                   observed_keys=None, discovery=None):
     """Build the run-data.json structure.
 
     Observation-only issues (no Target Version) are reported as
     ``incomplete`` rather than ``fail``: they were never judged on readiness.
+    ``discovery`` (from ``reconcile_target_versions``) is recorded so a
+    partial picklist mismatch or a degraded validation is in the archived
+    artifact, not only in the job's stderr.
     """
     observed_keys = observed_keys or set()
     issues_data = []
@@ -1035,6 +1115,8 @@ def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None,
         "checklist": _checklist_marker(config),
         "issues": issues_data,
     }
+    if discovery is not None:
+        data["discovery"] = discovery
     if issue_key:
         data["issue_key"] = issue_key
     return data
@@ -1186,10 +1268,27 @@ def main(argv=None):
     # picklists Jira actually has (single-issue mode bypasses discovery
     # JQL, so there is nothing to reconcile).
     resolved_versions = None
+    discovery_info = None
     if not args.issue:
-        constructed_versions = resolve_discovery_target_versions(config)
-        resolved_versions = reconcile_target_versions(
-            server, user, token, config, constructed_versions)
+        try:
+            constructed_versions = resolve_discovery_target_versions(config)
+        except OSError as exc:
+            # A missing/unreadable calendar is a designed failure, not a
+            # traceback: discovery would fail-closed to the never-match
+            # sentinel, so exit loudly with the artifacts still written.
+            _eprint(
+                "CALENDAR UNREADABLE: the release calendar could not be "
+                f"loaded ({exc}). Discovery would fail-closed to the "
+                "never-match sentinel — exiting instead of no-op'ing "
+                "green. Check config/release-calendar.json / the "
+                "configured jql.calendar_path."
+            )
+            run_data = build_run_data({}, config, args.dry_run, mode)
+            write_artifacts(run_data)
+            sys.exit(4)
+        resolved_versions, discovery_info = reconcile_target_versions(
+            server, user, token, config, constructed_versions,
+            project_filter=args.project)
         # Warn before the calendar runs dry, not just after: discovery
         # fail-closes on the far side of the last future code freeze, and
         # the CI-side 30-day guard only fires on a push, not on the
@@ -1218,7 +1317,8 @@ def main(argv=None):
         # HTTP 200 with zero rows). Artifacts are still written so the
         # archive keeps its trail, then the run exits non-zero.
         print("No issues found to evaluate.")
-        run_data = build_run_data({}, config, args.dry_run, mode, args.issue)
+        run_data = build_run_data({}, config, args.dry_run, mode, args.issue,
+                                  discovery=discovery_info)
         write_artifacts(run_data)
         if args.issue:
             _eprint(
@@ -1228,7 +1328,7 @@ def main(argv=None):
             sys.exit(5)
         versions = (resolved_versions if resolved_versions is not None
                     else resolve_discovery_target_versions(config))
-        constructed = (constructed_versions if args.issue is None
+        constructed = (constructed_versions if not args.issue
                        and resolved_versions is not None
                        else versions)
         if versions:
@@ -1246,9 +1346,12 @@ def main(argv=None):
             dropped = ", ".join(constructed)
             _eprint(
                 "PICKLIST MISMATCH: the release calendar resolves "
-                f"{len(constructed)} in-window event(s), but Jira has no "
-                "Target Version picklist matching any of them "
-                f"({dropped}), so discovery fail-closed to the never-match "
+                f"{len(constructed)} in-window Target Version name(s), "
+                "but Jira has no picklist matching any of them "
+                f"({dropped}; Jira holds "
+                f"{discovery_info['available'] if discovery_info else '?'} "
+                "picklist name(s) for the configured projects), so "
+                "discovery fail-closed to the never-match "
                 "sentinel and matched nothing. Check the Jira-side "
                 "jira-sync for those events (renamed picklists are "
                 "substituted automatically when they exist)."
@@ -1282,7 +1385,7 @@ def main(argv=None):
     }
     run_data = build_run_data(
         results_by_issue, config, args.dry_run, mode, args.issue,
-        observed_keys=observed_keys)
+        observed_keys=observed_keys, discovery=discovery_info)
     artifact_path = write_artifacts(run_data)
 
     # The summary print is the job's largest output burst. Keep a failed

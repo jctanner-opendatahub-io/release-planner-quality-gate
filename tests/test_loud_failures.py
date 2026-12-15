@@ -181,7 +181,10 @@ class TestMainZeroDiscovery:
                             "version": "3.8",
                             "event": "GA",
                             "planningFreeze": "2027-03-24",
-                            "codeFreeze": "2027-04-23",
+                            "codeFreeze": (
+                                __import__("datetime").date.today()
+                                + __import__("datetime").timedelta(days=120)
+                            ).isoformat(),
                             "releaseDate": "2027-05-26",
                         }
                     ],
@@ -192,8 +195,8 @@ class TestMainZeroDiscovery:
         cfg = _write_config(tmp_path, calendar_path=cal)
         with patch.object(qg, "discover_issues", return_value=[]), patch.object(
             qg,
-            "fetch_project_version_names",
-            return_value={"3.9 EA1 RHOAI RELEASE"},
+            "fetch_project_versions",
+            return_value={"3.9 EA1 RHOAI RELEASE": {"name": "x"}},
         ):
             with pytest.raises(SystemExit) as excinfo:
                 self._run_main(["--config", cfg])
@@ -215,7 +218,10 @@ class TestMainZeroDiscovery:
                         {
                             "version": "3.8",
                             "event": "GA",
-                            "codeFreeze": "2027-04-23",
+                            "codeFreeze": (
+                                __import__("datetime").date.today()
+                                + __import__("datetime").timedelta(days=120)
+                            ).isoformat(),
                         }
                     ],
                 }
@@ -225,19 +231,32 @@ class TestMainZeroDiscovery:
         cfg = _write_config(tmp_path, calendar_path=cal)
         with patch.object(
             qg,
-            "fetch_project_version_names",
-            return_value={"3.8 GA RHOAI RELEASE - [SUMMIT]"},
+            "fetch_project_versions",
+            return_value={
+                "3.8 GA RHOAI RELEASE - [SUMMIT]": {
+                    "name": "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                    "released": False, "archived": False,
+                },
+            },
         ), patch.object(
             qg, "search_issues", return_value=[{"key": "RHAISTRAT-1"}]
-        ) as search, patch.object(qg, "write_artifacts"):
-            self._run_main(["--config", cfg, "--dry-run"])
+        ) as search:
+            with patch.object(qg, "verify_credentials"), patch.object(
+                    qg, "write_artifacts") as write:
+                qg.main(["--config", cfg, "--dry-run"])
         # The run completes normally; the JQL must carry the substituted
         # name, not the constructed one.
         jql = search.call_args[0][3] if search.call_args else ""
         assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in jql
         assert '"3.8 GA RHOAI RELEASE"' not in jql
         err = capsys.readouterr().err
-        assert "substituting" in err
+        assert "variant(s)" in err
+        # The reconciliation outcome is in the archived artifact, not
+        # only on stderr (review round-1: partial mismatches must leave
+        # an audit trail).
+        run_data = write.call_args[0][0]
+        assert run_data["discovery"]["substituted"] == [
+            "3.8 GA RHOAI RELEASE - [SUMMIT]"]
 
     def test_single_issue_not_found_exits_5(
         self, jira_env, tmp_path, capsys
@@ -318,6 +337,8 @@ class TestCalendarExpiryWarning:
         cfg = _write_config(tmp_path, calendar_path=cal)
         with patch.object(qg, "discover_issues", return_value=[]), \
                 patch.object(qg, "write_artifacts"), \
+                patch.object(
+                    qg, "fetch_project_versions", return_value={}), \
                 pytest.raises(SystemExit):
             self._run_main(["--config", cfg])
         err = capsys.readouterr().err
@@ -349,6 +370,8 @@ class TestCalendarExpiryWarning:
         cfg = _write_config(tmp_path, calendar_path=cal)
         with patch.object(qg, "discover_issues", return_value=[]), \
                 patch.object(qg, "write_artifacts"), \
+                patch.object(
+                    qg, "fetch_project_versions", return_value={}), \
                 pytest.raises(SystemExit):
             self._run_main(["--config", cfg])
         err = capsys.readouterr().err

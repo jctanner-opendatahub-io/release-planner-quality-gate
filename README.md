@@ -71,15 +71,21 @@ It excludes Closed, Resolved, and Cancelled issues and limits Target Version to
 release-calendar events whose code freeze is still in the future. The calendar
 expands to RHOAI, RHAII, and RHELAI picklist values, then the expanded names
 are reconciled against the Target Version picklists Jira actually has (one
-`GET /project/{key}` per configured project): exact matches are kept, missing
-names are replaced by the Jira picklists that extend them with a suffix
-(e.g. `3.8 GA RHOAI RELEASE` → `3.8 GA RHOAI RELEASE - [SUMMIT]`), and names
-with no Jira match at all are dropped with a loud warning — Jira silently
-ignores unknown names in the JQL `IN` clause, so without this a picklist
-rename would darken discovery without any error. If the picklist fetch
-itself fails, the run degrades to the calendar-expanded names with a warning.
-The explicit `target_versions` override bypasses reconciliation and stays
-literal (emergency scope-narrowing).
+`GET /project/{key}/versions` per configured project): exact matches are
+kept; names are extended with the Jira picklists that add the bracket-tag
+suffix (`name + " - […]"`, e.g. `3.8 GA RHOAI RELEASE` → `3.8 GA RHOAI
+RELEASE - [SUMMIT]`), and both spellings are kept when they coexist, so
+issues holding either stay discoverable; other unrecognized shapes are
+dropped with a loud warning — Jira silently ignores unknown names in the
+JQL `IN` clause, so without this a picklist rename would darken discovery
+without any error. Archived picklists never satisfy a match, and picklists
+for cycles the calendar does not cover trigger a reverse-coverage warning
+(the failure shape that darkened 99 3.8-targeted Features while the
+calendar was still valid). If the picklist fetch itself fails, the run
+degrades to the calendar-expanded names with a warning, and the outcome is
+recorded in the run artifact's `discovery` block. The explicit
+`target_versions` override bypasses reconciliation and is used as written
+(bare `3.*` entries are still expanded; emergency scope-narrowing).
 
 Features with a blank Target Version are also in scope
 (`include_blank_target_version`), so a Feature missing that field gets a gate
