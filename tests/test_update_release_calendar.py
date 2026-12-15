@@ -110,6 +110,35 @@ def test_extract_events_prefers_top_level_jira_sync_release_row():
     assert events[("3.6", "EA1")]["releaseDate"] == "2026-09-23"
 
 
+def test_extract_events_accepts_tagged_jira_sync_release_rows():
+    # Product Pages named the 3.8 GA RHOAI row "3.8 GA RHOAI RELEASE - [SUMMIT]"
+    # and the Jira picklist mirrors that exact name; the strict pattern would
+    # silently drop the release date.
+    tasks = [
+        task("3.8 GA RHOAI RELEASE - [SUMMIT]", "2027-05-26",
+             flags=["ga", "jira-sync", "roadmap"], level=0),
+        task("3.8 GA RHAII RELEASE", "2027-05-26",
+             flags=["ga", "jira-sync"], level=0),
+        task("3.8 GA RHOAI Code Freeze - [SUMMIT]", "2027-04-23",
+             flags=["code", "freeze"], level=0),
+    ]
+    events = extract_events(tasks, "RHOAI")
+    assert events[("3.8", "GA")]["releaseDate"] == "2027-05-26"
+    assert events[("3.8", "GA")]["codeFreeze"] == "2027-04-23"
+
+
+def test_extract_events_still_rejects_suffixed_non_tag_rows():
+    # A row with free text after RELEASE (not a "- [tag]" suffix) stays
+    # unrecognized, so roll-up / window rows cannot sneak in as releases.
+    tasks = [
+        task("3.8 GA RHOAI RELEASE WINDOW", "2027-05-26", flags=["launch"]),
+        task("3.8 GA RHOAI RELEASE EXTRA", "2027-05-26",
+             flags=["ga", "jira-sync"]),
+    ]
+    events = extract_events(tasks, "RHOAI")
+    assert events == {}
+
+
 def test_extract_events_requires_jira_sync_for_release_rows():
     # A lone nested launch/roadmap RELEASE row must not become a releaseDate.
     tasks = [

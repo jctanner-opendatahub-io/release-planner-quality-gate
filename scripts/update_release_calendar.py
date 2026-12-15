@@ -87,19 +87,25 @@ _DEEPEST_LEVEL = 1_000_000
 
 # "<version> <event> <PRODUCT LINE> Planning Freeze|Code Freeze"
 # (\s+ everywhere: some rows carry double spaces, e.g. "3.5 GA  RHOAI Code Freeze";
-#  IGNORECASE: kind words are capitalized consistently today, but be tolerant)
+#  IGNORECASE: kind words are capitalized consistently today, but be tolerant;
+#  optional trailing tag, same as _RELEASE_RE)
 _FREEZE_RE = re.compile(
     r"^(?P<version>\d+(?:\.\d+)+)\s+(?P<event>EA\d+|GA)\s+"
     r"(?P<product>RHOAI|RHAII|RHELAI|AIPCC)\s+"
-    r"(?P<kind>Planning|Code)\s+Freeze\s*$",
+    r"(?P<kind>Planning|Code)\s+Freeze"
+    r"(?P<tag>\s+-\s+\[[^\]]+\])?\s*$",
     re.IGNORECASE,
 )
 # Top-level "<version> <event> <PRODUCT LINE> RELEASE" rows (jira-sync flag).
 # Only jira-sync rows are accepted: they mirror the Jira Target Version
-# picklists and are the canonical release dates.
+# picklists and are the canonical release dates. An optional trailing tag is
+# tolerated — Product Pages named the 3.8 GA RHOAI row
+# "3.8 GA RHOAI RELEASE - [SUMMIT]" and the Jira picklist mirrors that exact
+# name, so the strict form would silently drop the release date.
 _RELEASE_RE = re.compile(
     r"^(?P<version>\d+(?:\.\d+)+)\s+(?P<event>EA\d+|GA)\s+"
-    r"(?P<product>RHOAI|RHAII|RHELAI|AIPCC)\s+RELEASE\s*$",
+    r"(?P<product>RHOAI|RHAII|RHELAI|AIPCC)\s+RELEASE"
+    r"(?P<tag>\s+-\s+\[[^\]]+\])?\s*$",
     re.IGNORECASE,
 )
 _BARE_VERSION_RE = re.compile(r"^\d+\.\d+$")

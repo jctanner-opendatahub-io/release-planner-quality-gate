@@ -97,7 +97,8 @@
       "version": "3.8",
       "event": "GA",
       "planningFreeze": "2027-03-24",
-      "codeFreeze": "2027-04-23"
+      "codeFreeze": "2027-04-23",
+      "releaseDate": "2027-05-26"
     }
   ],
   "sync": {
