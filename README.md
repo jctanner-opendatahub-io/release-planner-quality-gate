@@ -158,6 +158,35 @@ Zero-issue `run-data.json` is still written (and pushed to the archive) before e
 
 **Degraded output (exit 0):** if stdout fails while printing the end-of-run summary — e.g. a non-blocking fd whose pipe buffer fills (the 2026-11-20 → 2026-12-03 crash window) — the run prints one `WARNING: summary output failed (...)` line to stderr, redirects stdout to a discard sink, and continues: `run-data.json` is already on disk and all labels/comments are still applied. The job stays green because the artifact and the Jira writes are the product; the summary can be rebuilt from the artifact. Error-path stderr diagnostics are likewise best-effort and can never abort the write loop.
 
+## Updating the Release Calendar
+
+Discovery only finds Target Versions whose **code freeze is still in the future**, resolved from `config/release-calendar.json`. When a new cycle (e.g. 3.8) is not in that file, discovery fail-closes to a never-match Target Version clause and every run reports `No issues found to evaluate.` — the job still exits 0. Re-sync the calendar whenever a new cycle starts planning or dates move:
+
+```bash
+uv run python scripts/update_release_calendar.py --dry-run   # preview changes
+uv run python scripts/update_release_calendar.py             # write the file
+```
+
+The script reads the RHOAI planning-freeze / code-freeze / release milestones straight from [Product Pages](https://productpages.redhat.com) (API v7), the system of record for release schedules. Authentication, in order of precedence (the first that applies wins):
+
+1. `PRODUCTPAGES_TOKEN` — a raw access token sent as a Bearer header.
+2. `PRODUCTPAGES_CLIENT_ID` + `PRODUCTPAGES_CLIENT_SECRET` — an EmployeeIDP service account (client_credentials grant), for automation. Request one through IT's SSO service account form (Production environment).
+3. **Kerberos ticket** (fallback when no credential env vars are set) — just `kinit` first; the script rides the Product Pages OIDC login flow with SPNEGO via `curl --negotiate`.
+
+`--base-url` must be HTTPS on an approved Product Pages host (default allowlist: `productpages.redhat.com`, `pp.engineering.redhat.com`; extend via `PRODUCTPAGES_ALLOWED_HOSTS`) so credentials are never sent over cleartext or to an unexpected host.
+
+Behavior notes:
+
+- Events are keyed by `(version, event)`; releases fetched from Product Pages are added or updated, and everything else (including hand-adjusted historical rows) is left untouched. A date Product Pages does not carry never overwrites an existing value — and a previously reported milestone that vanishes from the fetch is called out in the output.
+- Rows from a release page that belong to a different version (predecessor milestones copied onto later pages) are non-authoritative: they only fill gaps, never override.
+- Dates in Product Pages move as schedules slip — the printed change list (and your git diff) is the review surface. Commit the regenerated file like any other config change.
+- Draft and invalid schedule rows are ignored; non-ISO dates and malformed rows are skipped with a warning; freeze spans use the last day; release dates come only from the top-level `jira-sync` rows.
+- The calendar is written atomically, so an interrupted run cannot truncate it. If nothing at all can be extracted, the script exits 2 (use `--allow-empty` to downgrade) rather than claiming the calendar is current.
+- `generatedAt` / `sync.ranAt` record the last run that changed content; a provenance change (different releases or product line) also counts as a change so the sync block converges.
+- The calendar refuses to sync a different `--product-line` over one already synced (events are keyed by `(version, event)` only — pass `--force-product-line` to override). `--releases rhai-3.7` syncs a single release.
+
+The gate itself also fails loudly: a zero-issue batch run exits 4 when the calendar resolves no future code freeze (see [Failure modes](#failure-modes-loud-exits)), and a CI guard test (`test_release_calendar.py`) requires the committed calendar to always contain a code freeze ≥ 30 days out — so an exhausted calendar turns red instead of silently evaluating nothing.
+
 ## Testing
 
 ```bash
@@ -175,6 +204,7 @@ config/pipeline-settings.yaml  Active seven + retired definitions
 scripts/quality_gate.py        Orchestrator
 scripts/checks/                Check framework and implementations
 scripts/release_calendar.py    Target Version resolution
+scripts/update_release_calendar.py  Rebuild release-calendar.json from Product Pages
 scripts/report.py              JSON + YAML artifacts
 tests/                         Unit and integration coverage
 ```
