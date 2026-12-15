@@ -337,11 +337,21 @@ def _authenticate_kerberos(base_url: str, host: str | None = None) -> Auth:
 # ─── API calls ───────────────────────────────────────────────────────────────
 
 def api_get(base_url: str, auth: Auth, path: str, params: dict[str, str] | None = None):
-    """GET an API path (or an absolute pagination cursor URL) as JSON."""
+    """GET an API path (or an absolute pagination cursor URL) as JSON.
+
+    Absolute cursors are accepted only when they are HTTPS on the same
+    authority as ``base_url``: a same-host ``http://`` cursor would send
+    the bearer token or session cookie in cleartext, and the
+    ``--base-url`` allowlist must not be bypassable by a server-controlled
+    pagination URL.
+    """
     if urllib.parse.urlsplit(path).scheme:
         url = path
-        if urllib.parse.urlsplit(url).netloc != urllib.parse.urlsplit(base_url).netloc:
-            raise ProductPagesError(f"refusing off-origin pagination URL: {url}")
+        cursor = urllib.parse.urlsplit(url)
+        origin = urllib.parse.urlsplit(base_url)
+        if cursor.scheme != "https" or cursor.netloc != origin.netloc:
+            raise ProductPagesError(
+                f"refusing non-HTTPS or off-origin pagination URL: {url}")
     else:
         url = urllib.parse.urljoin(base_url + API_ROOT, path.lstrip("/"))
         if params:
@@ -513,6 +523,7 @@ def extract_events(tasks: list[dict], product_line: str) -> dict[tuple[str, str]
 
 
 def _merge_release_events(new_events: dict[tuple[str, str], dict],
+                          new_auth: dict[tuple[str, str], set],
                           found: dict[tuple[str, str], dict],
                           release: str, product: str) -> None:
     """Fold one release page's events into the accumulating set.
@@ -520,21 +531,31 @@ def _merge_release_events(new_events: dict[tuple[str, str], dict],
     Rows from the release whose shortname matches the version are
     authoritative; rows for other versions that show up on a later page
     (predecessor/dependency milestones) only fill gaps and never override.
+    ``new_auth`` records, per (version, event), which fields carry
+    authoritative values, so the calendar merge can keep a predecessor
+    row from overwriting a committed date (a scoped ``--releases rhai-3.8``
+    sync must not clobber 3.7's committed freezes via 3.7 rows mined off
+    the 3.8 page).
     """
     for key, dates in found.items():
         version, event = key
+        authoritative = release == f"{product}-{version}"
         current = new_events.get(key)
         if current is None:
             new_events[key] = dict(dates)
+            if authoritative:
+                new_auth.setdefault(key, set()).update(dates)
             continue
-        authoritative = release == f"{product}-{version}"
         for field, value in dates.items():
             if field not in current:
                 current[field] = value
+                if authoritative:
+                    new_auth.setdefault(key, set()).add(field)
             elif current[field] != value and authoritative:
                 print(f"  note: {release} overrides {version} {event} {field}: "
                       f"{current[field]} -> {value}", file=sys.stderr)
                 current[field] = value
+                new_auth.setdefault(key, set()).add(field)
             elif current[field] != value:
                 print(f"  note: {release} page disagrees on {version} {event} "
                       f"{field} ({value}); keeping {current[field]}", file=sys.stderr)
@@ -561,8 +582,19 @@ def _event_sort_key(event: dict) -> tuple[tuple[int, ...], int, int]:
 
 
 def merge_calendar(calendar: dict, new_events: dict[tuple[str, str], dict],
-                   releases: list[str], product_line: str) -> tuple[dict, list[str]]:
-    """Merge fetched events into a calendar dict. Returns (calendar, changes)."""
+                   releases: list[str], product_line: str,
+                   new_auth: dict[tuple[str, str], set] | None = None,
+                   ) -> tuple[dict, list[str]]:
+    """Merge fetched events into a calendar dict. Returns (calendar, changes).
+
+    A committed value is overwritten only when the new value is
+    authoritative for that field (from the release page whose shortname
+    matches the version) or when the committed value is missing; a
+    predecessor row mined off another release's page (e.g. a scoped
+    ``--releases rhai-3.8`` sync picking up 3.7 milestones) only fills
+    gaps.
+    """
+    new_auth = new_auth or {}
     changes: list[str] = []
     existing: dict[tuple[str, str], dict] = {}
     kept_rows: list[dict] = []
@@ -592,6 +624,7 @@ def merge_calendar(calendar: dict, new_events: dict[tuple[str, str], dict],
             existing[(version, event)] = entry
             changes.append(f"added {version} {event}: {dates}")
             continue
+        auth_fields = new_auth.get((version, event), set())
         for field, new_value in dates.items():
             old_value = current.get(field)
             if new_value == old_value:
@@ -600,9 +633,15 @@ def merge_calendar(calendar: dict, new_events: dict[tuple[str, str], dict],
                 print(f"  note: {version} {event}: Product Pages has no "
                       f"{field}; keeping existing {old_value!r}", file=sys.stderr)
                 continue
-            current[field] = new_value
-            changes.append(
-                f"updated {version} {event} {field}: {old_value} -> {new_value}")
+            if old_value is None or field in auth_fields:
+                current[field] = new_value
+                changes.append(
+                    f"updated {version} {event} {field}: {old_value} -> {new_value}")
+            else:
+                print(
+                    f"  note: {version} {event} {field}: non-authoritative "
+                    f"predecessor row ({new_value}); keeping committed "
+                    f"{old_value}", file=sys.stderr)
         # A previously reported milestone that vanished from the fetch is
         # worth surfacing even though the value is preserved.
         for field, old_value in current.items():
@@ -731,6 +770,7 @@ def main(argv=None) -> int:
     print(f"Syncing {len(releases)} release(s): {', '.join(releases)}")
 
     new_events: dict[tuple[str, str], dict] = {}
+    new_auth: dict[tuple[str, str], set] = {}
     drafts_dropped = 0
     for release in releases:
         tasks = fetch_schedule_tasks(args.base_url, auth, release)
@@ -740,7 +780,8 @@ def main(argv=None) -> int:
         found = extract_events(tasks, args.product_line)
         print(f"  {release}: {len(tasks)} tasks, {len(usable)} usable "
               f"(non-draft, non-invalid), {len(found)} event(s)")
-        _merge_release_events(new_events, found, release, args.product)
+        _merge_release_events(new_events, new_auth, found,
+                              release, args.product)
     if drafts_dropped:
         print(f"Ignored {drafts_dropped} draft/invalid task(s) across releases.")
 
@@ -752,7 +793,7 @@ def main(argv=None) -> int:
             return 2
 
     calendar, changes = merge_calendar(
-        calendar, new_events, releases, args.product_line)
+        calendar, new_events, releases, args.product_line, new_auth)
 
     if not changes:
         print("Calendar is already up to date.")

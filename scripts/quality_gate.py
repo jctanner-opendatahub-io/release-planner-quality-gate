@@ -182,9 +182,14 @@ def fetch_project_versions(server, user, token, projects):
     """
     versions: dict[str, dict] = {}
     for project in projects:
+        # Archived picklists are never the intended live target of an
+        # in-window calendar event, and keeping them would let a renamed-
+        # then-archived old name silently suppress its replacement. They
+        # are dropped per project BEFORE merging, so an archived entry
+        # from one project cannot shadow an active entry of the same
+        # name from another.
         try:
-            versions.update(_fetch_project_versions_one(
-                server, user, token, project))
+            one = _fetch_project_versions_one(server, user, token, project)
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
@@ -194,7 +199,10 @@ def fetch_project_versions(server, user, token, projects):
                 raise ValueError(
                     f"project payload for {project} has no 'versions' "
                     "key — cannot validate Target Version names")
-            versions.update(_extract_versions(payload.get("versions")))
+            one = _extract_versions(payload.get("versions"))
+        for name, version in one.items():
+            if not version.get("archived"):
+                versions[name] = version
     return versions
 
 
@@ -203,7 +211,10 @@ def fetch_project_versions(server, user, token, projects):
 # RHAII trains are deliberately out of scope (own schedule, no calendar
 # EA/GA shape).
 _PICKLIST_NAME_RE = re.compile(
-    r"^(\d+\.\d+)\s+\S.*RELEASE(?:\s+-\s+\[[^\]]+\])?$", re.IGNORECASE
+    r"^(\d+\.\d+)\s+(EA\d+|GA)\s+"
+    r"(RHOAI|RHAII|RHELAI|AIPCC)\s+RELEASE"
+    r"(?:\s+-\s+\[[^\]]+\])?$",
+    re.IGNORECASE,
 )
 
 
@@ -288,21 +299,24 @@ def reconcile_target_versions(server, user, token, config, constructed,
         available = fetch_project_versions(server, user, token, projects)
     except Exception as exc:  # noqa: BLE001 — advisory, never blocks discovery
         info["degraded"] = True
+        info["resolved"] = len(constructed)
         _eprint(
             "WARNING: could not list Jira Target Version picklists "
             f"({type(exc).__name__}: {exc}); using calendar-expanded "
             "names without validation."
         )
         return constructed, info
-    # Archived picklists are never the intended live target of an
-    # in-window calendar event, and keeping them would let a renamed-
-    # then-archived old name silently suppress its replacement.
+    # Defense in depth: fetch_project_versions already drops archived
+    # entries per project, but reconciliation must never let one satisfy
+    # a match even if a caller bypasses that filter (a renamed-then-
+    # archived old name would silently suppress its replacement).
     available = {
         name: version for name, version in available.items()
         if not version.get("archived")
     }
     if not available:
         info["degraded"] = True
+        info["resolved"] = len(constructed)
         _eprint(
             "WARNING: Jira reported no Target Version picklists for "
             f"{', '.join(projects)}; using calendar-expanded names "
@@ -320,7 +334,8 @@ def reconcile_target_versions(server, user, token, config, constructed,
             candidates.append(name)
         variants = sorted(
             v for v in available
-            if v.startswith(f"{name} - [") and v != name)
+            if v != name
+            and re.fullmatch(re.escape(name) + r" - \[[^\]]+\]", v))
         if variants:
             _eprint(
                 f"NOTE: including Jira picklist variant(s) of {name!r}: "
@@ -1269,9 +1284,15 @@ def main(argv=None):
     # JQL, so there is nothing to reconcile).
     resolved_versions = None
     discovery_info = None
+    # One clock read per run: discovery, the expiry warning, and the
+    # zero-issue guards must agree on "today" even if the run crosses
+    # midnight (a freeze dated today is in scope; a warning computed a
+    # day later must not disagree).
+    today = date.today()
     if not args.issue:
         try:
-            constructed_versions = resolve_discovery_target_versions(config)
+            constructed_versions = resolve_discovery_target_versions(
+                config, as_of=today)
         except OSError as exc:
             # A missing/unreadable calendar is a designed failure, not a
             # traceback: discovery would fail-closed to the never-match
@@ -1293,9 +1314,9 @@ def main(argv=None):
         # fail-closes on the far side of the last future code freeze, and
         # the CI-side 30-day guard only fires on a push, not on the
         # nightly run.
-        expiry = resolve_calendar_expiry(config)
+        expiry = resolve_calendar_expiry(config, as_of=today)
         if expiry is not None:
-            remaining = (expiry - date.today()).days
+            remaining = (expiry - today).days
             if remaining <= 30:
                 _eprint(
                     "WARNING: the release calendar's last future code "
@@ -1327,7 +1348,8 @@ def main(argv=None):
             )
             sys.exit(5)
         versions = (resolved_versions if resolved_versions is not None
-                    else resolve_discovery_target_versions(config))
+                    else resolve_discovery_target_versions(config,
+                                                        as_of=today))
         constructed = (constructed_versions if not args.issue
                        and resolved_versions is not None
                        else versions)

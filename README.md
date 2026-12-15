@@ -167,7 +167,7 @@ Two production incidents ran **green while doing nothing**: the stale-calendar w
 |---|---|---|
 | 2 | `GET /rest/api/3/myself` rejected the credentials at startup | Dead/rotated token; search would silently return zero issues as anonymous |
 | 3 | Discovery returned 0 issues while the release calendar resolves ≥1 target version | Credentials lost visibility, or Jira search is degraded — anomalous with a live calendar |
-| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired (fail-closed to the never-match sentinel — update `config/release-calendar.json`), **or** every in-window picklist was dropped by reconciliation: Jira has none of the matching Target Versions (renamed or unsynced — the message names them) |
+| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired (fail-closed to the never-match sentinel — update `config/release-calendar.json`), the calendar file missing/unreadable (check `jql.calendar_path` and read access), **or** every in-window picklist was dropped by reconciliation: Jira has none of the matching Target Versions (renamed or unsynced — the message names them) |
 | 5 | `--issue KEY` not found or not visible to these credentials | Single-issue mode |
 
 Zero-issue `run-data.json` is still written (and pushed to the archive) before exiting, so the audit trail is unchanged — only the exit status and stderr now tell the truth.
@@ -176,7 +176,7 @@ Zero-issue `run-data.json` is still written (and pushed to the archive) before e
 
 ## Updating the Release Calendar
 
-Discovery only finds Target Versions whose **code freeze is still in the future**, resolved from `config/release-calendar.json`. When a new cycle (e.g. 3.8) is not in that file, discovery fail-closes to a never-match Target Version clause and every run reports `No issues found to evaluate.` — the job still exits 0. Re-sync the calendar whenever a new cycle starts planning or dates move:
+Discovery only finds Target Versions whose **code freeze is still in the future**, resolved from `config/release-calendar.json`. A release cycle missing from that file falls out of discovery: issues targeting it are invisible to the gate, and once no in-window cycle remains at all, discovery fail-closes to a never-match Target Version clause, every run reports `No issues found to evaluate.`, and the batch exits 4 (see [Failure modes](#failure-modes-loud-exits)). The nightly reverse-coverage warning names unreleased Jira picklists the calendar does not cover. Re-sync the calendar whenever a new cycle starts planning or dates move:
 
 ```bash
 uv run python scripts/update_release_calendar.py --dry-run   # preview changes

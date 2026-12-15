@@ -253,15 +253,19 @@ class TestCalendarExpiry:
     def test_next_calendar_expiry_is_furthest_future_freeze(self):
         from datetime import timedelta
         from scripts.release_calendar import next_calendar_expiry
+        # One reference date for fixture and call: a midnight crossing
+        # between them must not change the answer.
+        as_of = date.today()
         calendar = {"events": [
             {"version": "3.6", "event": "GA",
-             "codeFreeze": (date.today() - timedelta(days=1)).isoformat()},
+             "codeFreeze": (as_of - timedelta(days=1)).isoformat()},
             {"version": "3.7", "event": "GA",
-             "codeFreeze": (date.today() + timedelta(days=40)).isoformat()},
+             "codeFreeze": (as_of + timedelta(days=40)).isoformat()},
             {"version": "3.8", "event": "EA1",
-             "codeFreeze": (date.today() + timedelta(days=90)).isoformat()},
+             "codeFreeze": (as_of + timedelta(days=90)).isoformat()},
         ]}
-        assert next_calendar_expiry(calendar) == date.today() + timedelta(days=90)
+        assert next_calendar_expiry(calendar, as_of=as_of) == \
+            as_of + timedelta(days=90)
 
     def test_next_calendar_expiry_none_when_expired(self):
         from scripts.release_calendar import next_calendar_expiry

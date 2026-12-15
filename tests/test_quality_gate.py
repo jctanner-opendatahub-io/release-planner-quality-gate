@@ -380,6 +380,84 @@ class TestReconcileTargetVersions:
             )
         assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
 
+    def test_archived_entry_cannot_shadow_active_name_across_projects(self):
+        # CodeRabbit Major: the same picklist name in two projects was
+        # last-writer-wins; an archived AIPCC entry would overwrite an
+        # active RHAISTRAT entry and the archived filter would then drop
+        # the valid name entirely. Archived entries are excluded per
+        # project BEFORE the merge now.
+        payloads = {
+            "/project/RHAISTRAT/versions": [
+                {"name": "3.8 GA RHOAI RELEASE", "archived": False},
+            ],
+            "/project/AIPCC/versions": [
+                {"name": "3.8 GA RHOAI RELEASE", "archived": True},
+            ],
+        }
+
+        def fake_api_call(server, path, user, token):
+            assert path in payloads, path
+            return payloads[path]
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            got = qg.fetch_project_versions(
+                "https://jira.example", "u", "t",
+                ["RHAISTRAT", "AIPCC"])
+        assert got == {"3.8 GA RHOAI RELEASE":
+                       {"name": "3.8 GA RHOAI RELEASE", "archived": False}}
+
+    def test_variant_match_requires_complete_bracket_tag(
+            self, tmp_path, capsys):
+        # CodeRabbit: unclosed or trailing-text tags must not be adopted.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT",
+                "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == []
+        assert info["dropped"] == ["3.8 GA RHOAI RELEASE"]
+        assert "dropping it from discovery" in capsys.readouterr().err
+
+    def test_uncovered_cycle_excludes_fast_trains(self, tmp_path, capsys):
+        # CodeRabbit: a Fast-N train for an uncovered cycle must not trip
+        # the reverse-coverage warning; only the calendar EA/GA grammar
+        # counts.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 EA1 RHOAI RELEASE",
+                "3.9 EA1 RHOAI RELEASE",
+                "3.9 [Fast-2] RHAII RELEASE",
+                "3.9 [Fast-1] RHAII RELEASE - [SUMMIT]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        err = capsys.readouterr().err
+        assert "3.9 EA1 RHOAI RELEASE" in err
+        assert "Fast" not in err
+
+    def test_degraded_paths_report_resolved_count(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            side_effect=urllib.error.URLError("dns"),
+        ):
+            _, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        assert info["degraded"] is True
+        assert info["resolved"] == 1
+
     def test_uncovered_cycle_picklists_warn(self, tmp_path, capsys):
         # Reverse coverage: Jira gains 3.9 picklists while the calendar
         # has no 3.9 events — the actual CC-93 failure shape.

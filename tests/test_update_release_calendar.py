@@ -6,7 +6,9 @@ import pytest
 
 import scripts.update_release_calendar as upd
 from scripts.update_release_calendar import (
+    Auth,
     ProductPagesError,
+    api_get,
     _event_sort_key,
     _merge_release_events,
     _parse_cookie_jar,
@@ -236,9 +238,12 @@ def test_extract_events_disagreement_warning_lists_all_conflicting_rows(capsys):
 
 def test_merge_release_events_authoritative_page_overrides():
     new_events = {("3.7", "GA"): {"codeFreeze": "2027-01-15"}}
+    new_auth: dict = {}
     # rhai-3.7 page (authoritative) disagrees with an earlier spurious row.
-    _merge_release_events(new_events, {("3.7", "GA"): {"codeFreeze": "2027-01-29"}},
+    _merge_release_events(new_events, new_auth,
+                          {("3.7", "GA"): {"codeFreeze": "2027-01-29"}},
                           "rhai-3.7", "rhai")
+    assert new_auth[("3.7", "GA")] == {"codeFreeze"}
     assert new_events[("3.7", "GA")]["codeFreeze"] == "2027-01-29"
 
 
@@ -247,8 +252,9 @@ def test_merge_release_events_non_authoritative_page_only_fills_gaps(capsys):
                                    "planningFreeze": "2026-12-11"}}
     # A predecessor milestone on the rhai-3.8 page: must not override dates,
     # may fill a missing field, and must warn on disagreement.
+    new_auth: dict = {}
     _merge_release_events(
-        new_events,
+        new_events, new_auth,
         {("3.7", "GA"): {"codeFreeze": "2027-01-15", "releaseDate": "2027-02-17"}},
         "rhai-3.8", "rhai")
     assert new_events[("3.7", "GA")] == {"codeFreeze": "2027-01-29",
@@ -259,7 +265,9 @@ def test_merge_release_events_non_authoritative_page_only_fills_gaps(capsys):
 
 def test_merge_release_events_first_page_creates_entries():
     new_events = {}
-    _merge_release_events(new_events, {("3.5", "EA2"): {"codeFreeze": "2026-06-19"}},
+    new_auth: dict = {}
+    _merge_release_events(new_events, new_auth,
+                          {("3.5", "EA2"): {"codeFreeze": "2026-06-19"}},
                           "rhai-3.5", "rhai")
     assert new_events == {("3.5", "EA2"): {"codeFreeze": "2026-06-19"}}
 
@@ -307,7 +315,10 @@ def test_merge_updates_changed_dates(calendar):
                         "codeFreeze": "2026-10-30",
                         "releaseDate": "2026-12-02"},
     }
-    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.6"], "RHOAI")
+    new_auth = {("3.6", "GA"): {"planningFreeze", "codeFreeze",
+                                "releaseDate"}}
+    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.6"],
+                                     "RHOAI", new_auth)
     ga = next(e for e in merged["events"] if e["version"] == "3.6")
     assert ga["codeFreeze"] == "2026-10-30"
     assert ga["releaseDate"] == "2026-12-02"
@@ -321,7 +332,9 @@ def test_merge_null_never_overwrites_existing_value(calendar):
         ("3.6", "GA"): {"planningFreeze": None, "codeFreeze": "2026-10-30",
                         "releaseDate": "2026-12-02"},
     }
-    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.6"], "RHOAI")
+    new_auth = {("3.6", "GA"): {"codeFreeze", "releaseDate"}}
+    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.6"],
+                                     "RHOAI", new_auth)
     ga = next(e for e in merged["events"] if e["version"] == "3.6")
     assert ga["planningFreeze"] == "2026-09-18"
     assert not any("planningFreeze" in change for change in _event_changes(changes))
@@ -331,7 +344,8 @@ def test_merge_reports_vanished_milestones(calendar, capsys):
     # The fetch no longer carries planningFreeze for a fetched event that has
     # one: preserved, but loudly.
     new_events = {("3.6", "GA"): {"codeFreeze": "2026-10-30"}}
-    merge_calendar(calendar, new_events, ["rhai-3.6"], "RHOAI")
+    merge_calendar(calendar, new_events, ["rhai-3.6"], "RHOAI",
+                   {("3.6", "GA"): {"codeFreeze"}})
     err = capsys.readouterr().err
     assert "did not report planningFreeze" in err
     assert "2026-09-18" in err
@@ -505,9 +519,14 @@ def test_http_json_wraps_network_errors(monkeypatch):
         upd._http_json("https://productpages.redhat.com/api/v7/whoami/", upd.Auth())
 
 
-def test_form_post_wraps_network_errors():
-    # .invalid never resolves; must surface as ProductPagesError, not a traceback.
-    with pytest.raises(ProductPagesError):
+def test_form_post_wraps_network_errors(monkeypatch):
+    # Network-free: stub urlopen instead of relying on .invalid DNS
+    # (a configured proxy can still make that request leave the machine).
+    def bad_urlopen(request, timeout=None):
+        raise urllib.error.URLError("name resolution failed")
+
+    monkeypatch.setattr(urllib.request, "urlopen", bad_urlopen)
+    with pytest.raises(ProductPagesError, match="network error"):
         upd._form_post("https://no-such-host.invalid/token",
                        {"grant_type": "client_credentials",
                         "client_id": "x", "client_secret": "y"})
@@ -680,3 +699,51 @@ def test_extract_events_warns_on_unrecognized_jira_sync_rows(capsys):
     assert events == {}
     err = capsys.readouterr().err
     assert "unrecognized jira-sync row" in err
+
+
+# ─── CodeRabbit round on PR #16 ──────────────────────────────────────────────
+
+def test_api_get_refuses_non_https_or_off_origin_cursors():
+    # A server-controlled pagination cursor must not be able to send the
+    # bearer token or session cookie in cleartext or to another host.
+    auth = Auth(bearer="token-value")
+    with pytest.raises(ProductPagesError, match="non-HTTPS"):
+        api_get("https://productpages.redhat.com", auth,
+                "http://productpages.redhat.com/api/v7/x/?cursor=1")
+    with pytest.raises(ProductPagesError, match="off-origin"):
+        api_get("https://productpages.redhat.com", auth,
+                "https://evil.example/api/v7/x/?cursor=1")
+    with pytest.raises(ProductPagesError, match="off-origin"):
+        api_get("https://productpages.redhat.com", auth,
+                "https://sub.productpages.redhat.com/api/v7/x/?cursor=1")
+
+
+def test_scoped_sync_cannot_overwrite_adjacent_release_dates(calendar, capsys):
+    # CodeRabbit Major: --releases rhai-3.8 mines 3.7 predecessor rows off
+    # the 3.8 page. They carry no authority for 3.7 fields, so a committed
+    # 3.6-style date must survive; only genuinely missing fields fill.
+    calendar["events"].append(
+        {"version": "3.7", "event": "GA",
+         "planningFreeze": "2026-12-11", "codeFreeze": "2027-01-29",
+         "releaseDate": "2027-02-17"})
+    new_events = {("3.7", "GA"): {"codeFreeze": "2027-01-15",
+                                  "releaseDate": "2027-02-17"}}
+    new_auth: dict = {}  # nothing authoritative for 3.7 on the 3.8 page
+    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.8"],
+                                     "RHOAI", new_auth)
+    ga = next(e for e in merged["events"] if e["version"] == "3.7")
+    assert ga["codeFreeze"] == "2027-01-29"
+    assert not any("updated 3.7 GA codeFreeze" in c for c in changes)
+    assert "predecessor row" in capsys.readouterr().err
+
+
+def test_authoritative_page_still_overwrites_committed_dates(calendar):
+    # A full sync reaches the release's own page: those rows are
+    # authoritative and do update committed values.
+    new_events = {("3.6", "GA"): {"codeFreeze": "2026-10-30"}}
+    new_auth = {("3.6", "GA"): {"codeFreeze"}}
+    merged, changes = merge_calendar(calendar, new_events, ["rhai-3.6"],
+                                     "RHOAI", new_auth)
+    ga = next(e for e in merged["events"] if e["version"] == "3.6")
+    assert ga["codeFreeze"] == "2026-10-30"
+    assert any("updated 3.6 GA codeFreeze" in c for c in changes)
