@@ -217,6 +217,222 @@ class TestBuildJql:
         with pytest.raises(ValueError, match="not a configured discovery scope"):
             build_jql(config, project_filter="NOTAPROJECT")
 
+    def test_resolved_versions_override_offline_resolution(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text('{"events":[]}')
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        # The reconciled names win even though the calendar resolves none.
+        jql = build_jql(
+            config,
+            resolved_versions=["3.8 GA RHOAI RELEASE - [SUMMIT]"],
+        )
+        assert 'cf[10855] IN ("3.8 GA RHOAI RELEASE - [SUMMIT]")' in jql
+
+    def test_empty_resolved_versions_fail_closed(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text(
+            '{"events":[{"version":"3.8","event":"GA",'
+            '"codeFreeze":"2027-04-23"}]}'
+        )
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        # Reconciliation dropped every name (no matching Jira picklist):
+        # the JQL must fail closed to the sentinel, never scan the backlog.
+        jql = build_jql(config, resolved_versions=[])
+        assert "__qg1-no-discovery-target-versions__" in jql
+
+
+class TestReconcileTargetVersions:
+    """Runtime validation of calendar-expanded names against Jira.
+
+    Jira silently ignores unknown names in a ``cf[...] IN (...)`` clause,
+    so a picklist rename (3.8 GA RHOAI RELEASE → 3.8 GA RHOAI RELEASE -
+    [SUMMIT]) darkens discovery without an error — the strat-creator
+    #128 failure class, applied to QG1.
+    """
+
+    def _config(self, tmp_path, explicit=None):
+        settings = {
+            "jql": {
+                "scopes": [
+                    {"project": "RHAISTRAT", "issuetypes": ["Feature"]},
+                ],
+                "target_versions_from_calendar": True,
+                "calendar_path": str(tmp_path / "cal.json"),
+            }
+        }
+        if explicit is not None:
+            settings["jql"]["target_versions"] = explicit
+        return settings
+
+    def _versions_payload(self, names):
+        return [
+            {"name": n, "released": False, "releaseDate": None}
+            for n in names
+        ]
+
+    def test_exact_names_are_kept(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_version_names",
+            return_value={
+                "3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"},
+        ):
+            got = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"],
+            )
+        assert got == ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"]
+
+    def test_suffixed_variant_is_substituted(self, tmp_path, capsys):
+        # 3.8 GA RHOAI exists in Jira only as "- [SUMMIT]".
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_version_names",
+            return_value={
+                "3.8 EA1 RHOAI RELEASE",
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                "3.8 GA RHAII RELEASE",
+            },
+        ):
+            got = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHOAI RELEASE"],
+            )
+        assert got == [
+            "3.8 EA1 RHOAI RELEASE",
+            "3.8 GA RHOAI RELEASE - [SUMMIT]",
+        ]
+        err = capsys.readouterr().err
+        assert "substituting" in err
+        assert "3.8 GA RHOAI RELEASE" in err
+
+    def test_missing_name_is_dropped_with_warning(self, tmp_path, capsys):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_version_names",
+            return_value={"3.9 EA1 RHOAI RELEASE"},
+        ):
+            got = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.9 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.9 EA1 RHOAI RELEASE"]
+        err = capsys.readouterr().err
+        assert "dropping it from discovery" in err
+        assert "3.8 EA1 RHOAI RELEASE" in err
+
+    def test_fetch_failure_degrades_to_constructed(self, tmp_path, capsys):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_version_names",
+            side_effect=urllib.error.URLError("dns"),
+        ):
+            got = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.8 EA1 RHOAI RELEASE"]
+        assert "without validation" in capsys.readouterr().err
+
+    def test_explicit_target_versions_kept_literal(self, tmp_path):
+        config = self._config(
+            tmp_path, explicit=["3.9 EA1 RHOAI RELEASE"])
+        with patch.object(qg, "fetch_project_version_names") as fetch:
+            got = qg.reconcile_target_versions(
+                None, None, None, config, ["3.9 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.9 EA1 RHOAI RELEASE"]
+        fetch.assert_not_called()
+
+    def test_empty_constructed_short_circuits(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(qg, "fetch_project_version_names") as fetch:
+            got = qg.reconcile_target_versions(None, None, None, config, [])
+        assert got == []
+        fetch.assert_not_called()
+
+    def _http_error(self, code, path):
+        return urllib.error.HTTPError(
+            f"https://jira.example/rest/api/3{path}", code, "err", {}, None)
+
+    def test_fetch_project_version_names_reads_versions_endpoint(self):
+        # Jira Cloud serves the versions endpoint as a plain array —
+        # verified live against a 225-version project.
+        def fake_api_call(server, path, user, token):
+            assert path == "/project/RHAISTRAT/versions", path
+            return [{"name": "3.8 GA RHOAI RELEASE - [SUMMIT]"},
+                    {"name": "  "}, {"name": None}]
+
+        with patch.object(qg, "api_call", side_effect=fake_api_call):
+            got = qg.fetch_project_version_names(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
+        assert got == {"3.8 GA RHOAI RELEASE - [SUMMIT]"}
+
+    def test_fetch_project_version_names_pages_paged_shape(self):
+        pages = [
+            {"values": [{"name": f"v{i}"} for i in range(50)],
+             "maxResults": 50, "startAt": 0, "isLast": False},
+            {"values": [{"name": "v50"}],
+             "maxResults": 50, "startAt": 50, "isLast": True},
+        ]
+        calls = []
+
+        def fake_api_call(server, path, user, token):
+            calls.append(path)
+            return pages[len(calls) - 1]
+
+        with patch.object(qg, "api_call", side_effect=fake_api_call):
+            got = qg.fetch_project_version_names(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
+        assert "v0" in got and "v50" in got and len(got) == 51
+        assert calls[1] == "/project/RHAISTRAT/versions?startAt=50&maxResults=50"
+
+    def test_fetch_project_version_names_falls_back_to_project_payload(self):
+        # jira-emulator has no /project/{key}/versions route (404); the
+        # versions embedded in the project payload are used instead.
+        payloads = {
+            "/project/RHAISTRAT": {
+                "versions": [
+                    {"name": "3.8 GA RHOAI RELEASE - [SUMMIT]"},
+                    {"name": "  "},
+                    {"name": None},
+                ],
+            },
+            "/project/AIPCC": {"versions": []},
+        }
+
+        def fake_api_call(server, path, user, token):
+            if path.endswith("/versions"):
+                raise self._http_error(404, path)
+            assert path in payloads, path
+            return payloads[path]
+
+        with patch.object(qg, "api_call", side_effect=fake_api_call):
+            got = qg.fetch_project_version_names(
+                "https://jira.example", "u", "t",
+                ["RHAISTRAT", "AIPCC"])
+        assert got == {"3.8 GA RHOAI RELEASE - [SUMMIT]"}
+
+    def test_fetch_project_version_names_propagates_auth_errors(self):
+        def fake_api_call(server, path, user, token):
+            raise self._http_error(403, path)
+
+        with patch.object(qg, "api_call", side_effect=fake_api_call), \
+                pytest.raises(urllib.error.HTTPError):
+            qg.fetch_project_version_names(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
+
 
 class TestDiscoveryLimits:
     def test_limit_caps_batch(self):

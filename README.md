@@ -69,7 +69,17 @@ QG1 discovers candidates with:
 
 It excludes Closed, Resolved, and Cancelled issues and limits Target Version to
 release-calendar events whose code freeze is still in the future. The calendar
-expands to RHOAI, RHAII, and RHELAI picklist values.
+expands to RHOAI, RHAII, and RHELAI picklist values, then the expanded names
+are reconciled against the Target Version picklists Jira actually has (one
+`GET /project/{key}` per configured project): exact matches are kept, missing
+names are replaced by the Jira picklists that extend them with a suffix
+(e.g. `3.8 GA RHOAI RELEASE` → `3.8 GA RHOAI RELEASE - [SUMMIT]`), and names
+with no Jira match at all are dropped with a loud warning — Jira silently
+ignores unknown names in the JQL `IN` clause, so without this a picklist
+rename would darken discovery without any error. If the picklist fetch
+itself fails, the run degrades to the calendar-expanded names with a warning.
+The explicit `target_versions` override bypasses reconciliation and stays
+literal (emergency scope-narrowing).
 
 Features with a blank Target Version are also in scope
 (`include_blank_target_version`), so a Feature missing that field gets a gate
@@ -151,7 +161,7 @@ Two production incidents ran **green while doing nothing**: the stale-calendar w
 |---|---|---|
 | 2 | `GET /rest/api/3/myself` rejected the credentials at startup | Dead/rotated token; search would silently return zero issues as anonymous |
 | 3 | Discovery returned 0 issues while the release calendar resolves ≥1 target version | Credentials lost visibility, or Jira search is degraded — anomalous with a live calendar |
-| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired; discovery fail-closed to the never-match sentinel — update `config/release-calendar.json` |
+| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired (fail-closed to the never-match sentinel — update `config/release-calendar.json`), **or** every in-window picklist was dropped by reconciliation: Jira has none of the matching Target Versions (renamed or unsynced — the message names them) |
 | 5 | `--issue KEY` not found or not visible to these credentials | Single-issue mode |
 
 Zero-issue `run-data.json` is still written (and pushed to the archive) before exiting, so the audit trail is unchanged — only the exit status and stderr now tell the truth.

@@ -163,6 +163,82 @@ class TestMainZeroDiscovery:
         err = capsys.readouterr().err
         assert "CALENDAR EXPIRED" in err
 
+    def test_zero_issues_with_unmatched_picklists_exits_4(
+        self, jira_env, tmp_path, capsys
+    ):
+        """Calendar has future events but Jira has none of the picklists.
+
+        Reconciliation drops every name, discovery fail-closes, and the
+        exit-4 message names the mismatch instead of blaming the calendar.
+        """
+        cal = tmp_path / "release-calendar.json"
+        cal.write_text(
+            __import__("json").dumps(
+                {
+                    "generatedAt": "2026-12-15",
+                    "events": [
+                        {
+                            "version": "3.8",
+                            "event": "GA",
+                            "planningFreeze": "2027-03-24",
+                            "codeFreeze": "2027-04-23",
+                            "releaseDate": "2027-05-26",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = _write_config(tmp_path, calendar_path=cal)
+        with patch.object(qg, "discover_issues", return_value=[]), patch.object(
+            qg,
+            "fetch_project_version_names",
+            return_value={"3.9 EA1 RHOAI RELEASE"},
+        ):
+            with pytest.raises(SystemExit) as excinfo:
+                self._run_main(["--config", cfg])
+        assert excinfo.value.code == 4
+        err = capsys.readouterr().err
+        assert "PICKLIST MISMATCH" in err
+        assert "3.8 GA RHOAI RELEASE" in err
+
+    def test_reconciliation_substitution_flows_into_discovery(
+        self, jira_env, tmp_path, capsys
+    ):
+        """The [SUMMIT] rename: the substituted variant reaches the JQL."""
+        cal = tmp_path / "release-calendar.json"
+        cal.write_text(
+            __import__("json").dumps(
+                {
+                    "generatedAt": "2026-12-15",
+                    "events": [
+                        {
+                            "version": "3.8",
+                            "event": "GA",
+                            "codeFreeze": "2027-04-23",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = _write_config(tmp_path, calendar_path=cal)
+        with patch.object(
+            qg,
+            "fetch_project_version_names",
+            return_value={"3.8 GA RHOAI RELEASE - [SUMMIT]"},
+        ), patch.object(
+            qg, "search_issues", return_value=[{"key": "RHAISTRAT-1"}]
+        ) as search, patch.object(qg, "write_artifacts"):
+            self._run_main(["--config", cfg, "--dry-run"])
+        # The run completes normally; the JQL must carry the substituted
+        # name, not the constructed one.
+        jql = search.call_args[0][3] if search.call_args else ""
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in jql
+        assert '"3.8 GA RHOAI RELEASE"' not in jql
+        err = capsys.readouterr().err
+        assert "substituting" in err
+
     def test_single_issue_not_found_exits_5(
         self, jira_env, tmp_path, capsys
     ):

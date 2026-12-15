@@ -33,6 +33,7 @@ from scripts.jira_utils import (
     add_comment,
     markdown_to_adf,
     fetch_child_epics_by_parent,
+    api_call,
     DEFAULT_ENGINEERING_PROJECTS,
 )
 from scripts.checks.hard_checks import (
@@ -117,6 +118,153 @@ def _configured_projects(jql_cfg: dict) -> list:
     return [jql_cfg["project"]] if jql_cfg.get("project") else []
 
 
+def _extract_version_names(rows) -> set[str]:
+    """Name strings from a list of version dicts."""
+    names: set[str] = set()
+    for version in rows or []:
+        if isinstance(version, dict):
+            name = str(version.get("name") or "").strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _fetch_project_version_names_one(server, user, token, project) -> set[str]:
+    """Version names for one project, from the versions endpoint.
+
+    ``GET /rest/api/3/project/{key}/versions`` returns every version of the
+    project. Jira Cloud serves it as a plain JSON array on this instance
+    (verified live against a 225-version project) but may serve the paged
+    shape (``values`` / ``maxResults`` / ``isLast``) elsewhere; both are
+    handled. Single attempt, no retry loop: reconciliation is advisory and
+    degrades gracefully upstream.
+    """
+    collected: set[str] = set()
+    start_at = 0
+    first = True
+    while True:
+        path = f"/project/{project}/versions"
+        if not first:
+            path += f"?startAt={start_at}&maxResults=50"
+        payload = api_call(server, path, user, token)
+        first = False
+        if isinstance(payload, list):
+            # Plain-array shape: the complete list in one response.
+            return collected | _extract_version_names(payload)
+        if isinstance(payload, dict) and "values" in payload:
+            values = payload.get("values") or []
+            collected |= _extract_version_names(values)
+            page_size = payload.get("maxResults") or 50
+            if payload.get("isLast") or len(values) < page_size:
+                return collected
+            start_at += len(values)
+            continue
+        raise ValueError(
+            f"unexpected versions payload for {project}: "
+            f"{type(payload).__name__}"
+        )
+
+
+def fetch_project_version_names(server, user, token, projects):
+    """Names of every Target Version picklist across the given projects.
+
+    Prefers the versions endpoint (complete on Jira Cloud); when it is not
+    implemented (jira-emulator), falls back to the versions embedded in the
+    project payload. Single attempt per call, no retry loop: reconciliation
+    is advisory and degrades gracefully to the calendar-expanded names when
+    this fails.
+    """
+    names: set[str] = set()
+    for project in projects:
+        try:
+            names |= _fetch_project_version_names_one(
+                server, user, token, project)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            payload = api_call(server, f"/project/{project}", user, token)
+            names |= _extract_version_names(
+                (payload or {}).get("versions"))
+    return names
+
+
+def reconcile_target_versions(server, user, token, config, constructed):
+    """Validate calendar-expanded Target Version names against Jira.
+
+    Jira silently ignores unknown version names in a ``cf[...] IN (...)``
+    clause, so a picklist rename darkens discovery without any error —
+    the same failure class as strat-creator #128 (fixed there by deriving
+    versions from the API instead of quoting names). Product Pages named
+    the 3.8 GA RHOAI picklist ``3.8 GA RHOAI RELEASE - [SUMMIT]``, so the
+    calendar-expanded ``3.8 GA RHOAI RELEASE`` matches nothing and 63
+    3.8-targeted Features would be invisible again.
+
+    For each constructed name:
+
+    - kept as-is when Jira has that exact picklist;
+    - replaced by the existing Jira picklists that extend it with a
+      suffix (``name + " "`` prefix match) when the exact name is
+      missing;
+    - dropped (with a loud warning) when nothing matches, because the
+      never-matching name contributes nothing but silence.
+
+    Never raises: any fetch failure degrades to the constructed names
+    (today's behavior) with a warning. The explicit ``target_versions``
+    override is kept literal — it is the emergency scope-narrowing
+    control.
+    """
+    constructed = list(constructed or [])
+    if not constructed:
+        return constructed
+    jql_cfg = config.get("jql") or {}
+    if jql_cfg.get("target_versions"):
+        return constructed
+    projects = _configured_projects(jql_cfg)
+    if not projects:
+        return constructed
+    try:
+        available = fetch_project_version_names(server, user, token, projects)
+    except Exception as exc:  # noqa: BLE001 — advisory, never blocks discovery
+        _eprint(
+            "WARNING: could not list Jira Target Version picklists "
+            f"({type(exc).__name__}: {exc}); using calendar-expanded "
+            "names without validation."
+        )
+        return constructed
+    if not available:
+        _eprint(
+            "WARNING: Jira reported no Target Version picklists for "
+            f"{', '.join(projects)}; using calendar-expanded names "
+            "without validation."
+        )
+        return constructed
+
+    reconciled: list[str] = []
+    seen: set[str] = set()
+    for name in constructed:
+        if name in available:
+            candidates = [name]
+        else:
+            candidates = sorted(
+                v for v in available if v.startswith(f"{name} "))
+            if candidates:
+                _eprint(
+                    f"NOTE: Jira has no picklist {name!r}; substituting "
+                    f"existing variant(s): {', '.join(candidates)}."
+                )
+            else:
+                _eprint(
+                    f"WARNING: no Jira Target Version matches {name!r} "
+                    "— dropping it from discovery (Jira silently ignores "
+                    "unknown names in the JQL IN clause)."
+                )
+        for candidate in candidates:
+            if candidate not in seen:
+                seen.add(candidate)
+                reconciled.append(candidate)
+    return reconciled
+
+
 def _target_version_clause(jql_cfg: dict, versions: list):
     """Build the Target Version filter clause, or None when unconstrained.
 
@@ -137,7 +285,7 @@ def _target_version_clause(jql_cfg: dict, versions: list):
     return clause
 
 
-def build_jql(config, as_of=None, project_filter=None):
+def build_jql(config, as_of=None, project_filter=None, resolved_versions=None):
     """Build discovery JQL from pipeline-settings config.
 
     Supports either legacy ``jql.project`` or multi-scope ``jql.scopes``.
@@ -149,7 +297,9 @@ def build_jql(config, as_of=None, project_filter=None):
     omitting the filter and scanning the whole backlog.
 
     ``project_filter`` narrows discovery to a single configured project
-    (used by ``--project`` for staged rollouts).
+    (used by ``--project`` for staged rollouts). ``resolved_versions``
+    (from ``reconcile_target_versions``) overrides offline resolution, so
+    the JQL uses exactly the names that were validated against Jira.
     """
     jql_cfg = config["jql"]
     scopes = jql_cfg.get("scopes")
@@ -172,7 +322,10 @@ def build_jql(config, as_of=None, project_filter=None):
     for label in jql_cfg.get("required_labels") or []:
         clauses.append(f'labels = "{label}"')
 
-    versions = resolve_discovery_target_versions(config, as_of=as_of)
+    if resolved_versions is None:
+        versions = resolve_discovery_target_versions(config, as_of=as_of)
+    else:
+        versions = resolved_versions
     tv_clause = _target_version_clause(jql_cfg, versions)
     if tv_clause:
         clauses.append(tv_clause)
@@ -213,12 +366,14 @@ def collect_required_fields(config):
 
 
 def discover_issues(config, server, user, token, issue_key=None, limit=None,
-                    project_filter=None):
+                    project_filter=None, resolved_versions=None):
     """Discover issues to evaluate — single key or JQL batch.
 
     ``limit`` caps a batch run (sorted by the configured order) so a first
     post-merge run can be staged; ``project_filter`` narrows discovery to
-    one configured project.
+    one configured project. ``resolved_versions`` (from
+    ``reconcile_target_versions``) overrides the offline calendar
+    resolution so the executed JQL uses exactly the validated names.
     """
     fields = collect_required_fields(config)
     if issue_key:
@@ -233,7 +388,8 @@ def discover_issues(config, server, user, token, issue_key=None, limit=None,
                 raise
             return []
         return [issue] if issue else []
-    jql = build_jql(config, project_filter=project_filter)
+    jql = build_jql(config, project_filter=project_filter,
+                    resolved_versions=resolved_versions)
     issues = search_issues(server, user, token, jql, fields=fields)
     if limit is not None and len(issues) > limit:
         _eprint(
@@ -1023,10 +1179,20 @@ def main(argv=None):
     mode = "single" if args.issue else "batch"
     print(f"Release Quality Gate 1 — mode={mode}, dry_run={args.dry_run}")
 
+    # Reconcile calendar-expanded Target Version names against the
+    # picklists Jira actually has (single-issue mode bypasses discovery
+    # JQL, so there is nothing to reconcile).
+    resolved_versions = None
+    if not args.issue:
+        constructed_versions = resolve_discovery_target_versions(config)
+        resolved_versions = reconcile_target_versions(
+            server, user, token, config, constructed_versions)
+
     issues = discover_issues(config, server, user, token,
                              issue_key=args.issue,
                              limit=None if args.issue else args.limit,
-                             project_filter=args.project)
+                             project_filter=args.project,
+                             resolved_versions=resolved_versions)
     if not issues:
         # Loud zero-discovery guards: a silent green no-op hid both the
         # 2026-11 stale-calendar window and the 2026-11-15/16 revoked-
@@ -1042,7 +1208,11 @@ def main(argv=None):
                 f"credentials (or does not exist)."
             )
             sys.exit(5)
-        versions = resolve_discovery_target_versions(config)
+        versions = (resolved_versions if resolved_versions is not None
+                    else resolve_discovery_target_versions(config))
+        constructed = (constructed_versions if args.issue is None
+                       and resolved_versions is not None
+                       else versions)
         if versions:
             _eprint(
                 "ANOMALY: discovery returned 0 issues while the release "
@@ -1054,11 +1224,24 @@ def main(argv=None):
                 "happen with a live calendar."
             )
             sys.exit(3)
+        if constructed:
+            dropped = ", ".join(constructed)
+            _eprint(
+                "PICKLIST MISMATCH: the release calendar resolves "
+                f"{len(constructed)} in-window event(s), but Jira has no "
+                "Target Version picklist matching any of them "
+                f"({dropped}), so discovery fail-closed to the never-match "
+                "sentinel and matched nothing. Check the Jira-side "
+                "jira-sync for those events (renamed picklists are "
+                "substituted automatically when they exist)."
+            )
+            sys.exit(4)
         _eprint(
             "CALENDAR EXPIRED: the release calendar resolved no target "
             "versions, so discovery fail-closed to the never-match "
             "sentinel and matched nothing. Update "
-            "config/release-calendar.json with the next cycle's events."
+            "config/release-calendar.json with the next cycle's events "
+            "(run scripts/update_release_calendar.py)."
         )
         sys.exit(4)
 
