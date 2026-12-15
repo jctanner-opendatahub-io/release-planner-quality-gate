@@ -195,7 +195,7 @@ Behavior notes:
 - `generatedAt` / `sync.ranAt` record the last run that changed content; a provenance change (different releases or product line) also counts as a change so the sync block converges.
 - The calendar refuses to sync a different `--product-line` over one already synced (events are keyed by `(version, event)` only — pass `--force-product-line` to override). `--releases rhai-3.7` syncs a single release.
 
-The gate itself also fails loudly: a zero-issue batch run exits 4 when the calendar resolves no future code freeze (see [Failure modes](#failure-modes-loud-exits)), and a CI guard test (`test_release_calendar.py`) requires the committed calendar to always contain a code freeze ≥ 30 days out — so an exhausted calendar turns red instead of silently evaluating nothing.
+The gate itself also fails loudly: a zero-issue batch run exits 4 when the calendar resolves no future code freeze (see [Failure modes](#failure-modes-loud-exits)), a CI guard test (`test_release_calendar.py`) requires the committed calendar to always contain a code freeze ≥ 30 days out — so an exhausted calendar turns red instead of silently evaluating nothing — and each nightly batch run prints a stderr warning once the calendar's last future code freeze is within 30 days, so the job trace shows the cliff coming.
 
 ## Testing
 

@@ -247,3 +247,48 @@ def test_repo_calendar_has_code_freeze_beyond_30_days():
         "config/release-calendar.json has no code freeze ≥ 30 days out — "
         "QG1 discovery is about to fail closed; run "
         "scripts/update_release_calendar.py and commit the refreshed calendar")
+
+
+class TestCalendarExpiry:
+    def test_next_calendar_expiry_is_furthest_future_freeze(self):
+        from datetime import timedelta
+        from scripts.release_calendar import next_calendar_expiry
+        calendar = {"events": [
+            {"version": "3.6", "event": "GA",
+             "codeFreeze": (date.today() - timedelta(days=1)).isoformat()},
+            {"version": "3.7", "event": "GA",
+             "codeFreeze": (date.today() + timedelta(days=40)).isoformat()},
+            {"version": "3.8", "event": "EA1",
+             "codeFreeze": (date.today() + timedelta(days=90)).isoformat()},
+        ]}
+        assert next_calendar_expiry(calendar) == date.today() + timedelta(days=90)
+
+    def test_next_calendar_expiry_none_when_expired(self):
+        from scripts.release_calendar import next_calendar_expiry
+        calendar = {"events": [
+            {"version": "3.6", "event": "GA", "codeFreeze": "2026-01-01"},
+        ]}
+        assert next_calendar_expiry(
+            calendar, as_of=date(2026, 12, 15)) is None
+
+    def test_resolve_calendar_expiry_respects_overrides(self, tmp_path):
+        from scripts.release_calendar import resolve_calendar_expiry
+        cal = tmp_path / "cal.json"
+        cal.write_text('{"events":[{"version":"3.8","event":"GA",'
+                       '"codeFreeze":"2027-04-23"}]}')
+        calendar_driven = {"jql": {"calendar_path": str(cal)}}
+        assert resolve_calendar_expiry(
+            calendar_driven, as_of=date(2026, 12, 15)) == date(2027, 4, 23)
+        explicit = {"jql": {"target_versions": ["3.8 GA RHOAI RELEASE"],
+                            "calendar_path": str(cal)}}
+        assert resolve_calendar_expiry(
+            explicit, as_of=date(2026, 12, 15)) is None
+        disabled = {"jql": {"target_versions_from_calendar": False,
+                            "calendar_path": str(cal)}}
+        assert resolve_calendar_expiry(
+            disabled, as_of=date(2026, 12, 15)) is None
+
+    def test_resolve_calendar_expiry_missing_file_is_none(self, tmp_path):
+        from scripts.release_calendar import resolve_calendar_expiry
+        config = {"jql": {"calendar_path": str(tmp_path / "nope.json")}}
+        assert resolve_calendar_expiry(config) is None

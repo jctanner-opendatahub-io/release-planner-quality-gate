@@ -228,3 +228,38 @@ def resolve_discovery_target_versions(
 
     calendar = _load_configured_calendar(jql_cfg)
     return expand_jira_names_for_future_events(calendar, as_of=as_of)
+
+
+def next_calendar_expiry(calendar: dict, as_of: date | None = None) -> date | None:
+    """Date of the furthest future code freeze, or None when none remain.
+
+    Discovery fail-closes once every event's code freeze is past; the last
+    future code freeze is therefore the calendar's effective expiry date.
+    """
+    as_of = as_of or date.today()
+    future = [
+        cf for _version, _event, cf in _iter_bare_calendar_events(calendar)
+        if cf >= as_of
+    ]
+    return max(future) if future else None
+
+
+def resolve_calendar_expiry(config: dict, as_of: date | None = None) -> date | None:
+    """The configured calendar's expiry, or None when it is not in use.
+
+    Returns None (not a date) when an explicit ``target_versions``
+    override is set or calendar-driven resolution is disabled, so callers
+    do not warn about a calendar they are not using. A missing calendar
+    file also returns None — the fail-closed discovery path reports that
+    loudly already.
+    """
+    jql_cfg = (config.get("jql") or {})
+    if jql_cfg.get("target_versions"):
+        return None
+    if not jql_cfg.get("target_versions_from_calendar", True):
+        return None
+    try:
+        calendar = _load_configured_calendar(jql_cfg)
+    except OSError:
+        return None
+    return next_calendar_expiry(calendar, as_of=as_of)

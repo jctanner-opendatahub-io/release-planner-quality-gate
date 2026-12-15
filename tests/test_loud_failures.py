@@ -281,3 +281,75 @@ class TestMainZeroDiscovery:
                 ) as mock_write:
                     qg.main(["--config", cfg])
         assert mock_write.called
+
+
+class TestCalendarExpiryWarning:
+    def _run_main(self, argv):
+        with patch.object(qg, "verify_credentials"), patch.object(
+            qg, "write_artifacts"
+        ):
+            qg.main(argv)
+
+    def test_warning_fires_when_calendar_near_expiry(
+        self, jira_env, tmp_path, capsys
+    ):
+        """Batch runs warn while the last future code freeze is <= 30 days
+        out, so the nightly trace shows the cliff coming instead of only
+        the exit-4 after it."""
+        from datetime import date, timedelta
+        cal = tmp_path / "release-calendar.json"
+        cal.write_text(
+            __import__("json").dumps(
+                {
+                    "generatedAt": "2026-12-15",
+                    "events": [
+                        {
+                            "version": "3.8",
+                            "event": "GA",
+                            "codeFreeze": (
+                                date.today() + timedelta(days=10)
+                            ).isoformat(),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = _write_config(tmp_path, calendar_path=cal)
+        with patch.object(qg, "discover_issues", return_value=[]), \
+                patch.object(qg, "write_artifacts"), \
+                pytest.raises(SystemExit):
+            self._run_main(["--config", cfg])
+        err = capsys.readouterr().err
+        assert "last future code freeze" in err
+        assert "update_release_calendar.py" in err
+
+    def test_no_warning_when_calendar_far_from_expiry(
+        self, jira_env, tmp_path, capsys
+    ):
+        from datetime import date, timedelta
+        cal = tmp_path / "release-calendar.json"
+        cal.write_text(
+            __import__("json").dumps(
+                {
+                    "generatedAt": "2026-12-15",
+                    "events": [
+                        {
+                            "version": "3.8",
+                            "event": "GA",
+                            "codeFreeze": (
+                                date.today() + timedelta(days=200)
+                            ).isoformat(),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = _write_config(tmp_path, calendar_path=cal)
+        with patch.object(qg, "discover_issues", return_value=[]), \
+                patch.object(qg, "write_artifacts"), \
+                pytest.raises(SystemExit):
+            self._run_main(["--config", cfg])
+        err = capsys.readouterr().err
+        assert "last future code freeze" not in err

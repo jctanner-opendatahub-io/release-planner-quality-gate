@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import urllib.error
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import yaml
 
@@ -41,7 +41,10 @@ from scripts.checks.hard_checks import (
     preview_child_keys,
 )
 from scripts.fpdor_severity import check_severity_label, sort_checks_for_display
-from scripts.release_calendar import resolve_discovery_target_versions
+from scripts.release_calendar import (
+    resolve_calendar_expiry,
+    resolve_discovery_target_versions,
+)
 
 
 CONFIG_PATH = os.path.join(
@@ -1187,6 +1190,21 @@ def main(argv=None):
         constructed_versions = resolve_discovery_target_versions(config)
         resolved_versions = reconcile_target_versions(
             server, user, token, config, constructed_versions)
+        # Warn before the calendar runs dry, not just after: discovery
+        # fail-closes on the far side of the last future code freeze, and
+        # the CI-side 30-day guard only fires on a push, not on the
+        # nightly run.
+        expiry = resolve_calendar_expiry(config)
+        if expiry is not None:
+            remaining = (expiry - date.today()).days
+            if remaining <= 30:
+                _eprint(
+                    "WARNING: the release calendar's last future code "
+                    f"freeze is {expiry.isoformat()} ({remaining} day(s) "
+                    "out). Run scripts/update_release_calendar.py and "
+                    "commit the refreshed calendar — past that date QG1 "
+                    "discovery fail-closes and evaluates nothing."
+                )
 
     issues = discover_issues(config, server, user, token,
                              issue_key=args.issue,
