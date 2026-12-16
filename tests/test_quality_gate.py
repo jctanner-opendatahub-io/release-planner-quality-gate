@@ -724,17 +724,24 @@ class TestReconcileTargetVersions:
         fetch.assert_not_called()
 
     def test_project_filter_narrows_fetch(self, tmp_path):
+        # CodeRabbit: the old shape configured only RHAISTRAT, so the
+        # AIPCC filter emptied the project list and returned before the
+        # fetch ever ran (the fake_fetch assertion was unreachable);
+        # even when the fetch ran, reconcile_target_versions' broad
+        # except swallowed its AssertionError. Two scopes plus the
+        # mock's recorded call make missing narrowing fail loudly.
         config = self._config(tmp_path)
+        config["jql"]["scopes"].append(
+            {"project": "AIPCC", "issuetypes": ["Feature"]})
 
-        def fake_fetch(server, user, token, projects):
-            assert projects == ["AIPCC"], projects
-            return self._versions("3.8 EA1 RHOAI RELEASE")
-
-        with patch.object(qg, "fetch_project_versions",
-                          side_effect=fake_fetch):
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions("3.8 EA1 RHOAI RELEASE"),
+        ) as fetch:
             qg.reconcile_target_versions(
                 None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
                 project_filter="AIPCC")
+        fetch.assert_called_once_with(None, None, None, ["AIPCC"])
 
     def test_fetch_project_versions_reads_versions_endpoint(self):
         # Jira Cloud serves the versions endpoint as a plain array —
