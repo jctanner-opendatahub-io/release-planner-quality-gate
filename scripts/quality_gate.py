@@ -217,6 +217,12 @@ _PICKLIST_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Bracket-tag charset a Jira-supplied variant may carry. Jira picklist
+# names reach the discovery JQL verbatim, so anything outside this safe
+# set (quotes, backslashes, parentheses, ...) is a JQL injection attempt
+# or a corrupt name (CWE-89/CWE-943) and must never be adopted.
+_PICKLIST_TAG_CHARS = r"[A-Za-z0-9 ._-]+"
+
 
 def _warn_uncovered_picklists(available, constructed):
     """Reverse-coverage: Jira picklists the calendar window does not cover.
@@ -332,10 +338,28 @@ def reconcile_target_versions(server, user, token, config, constructed,
         candidates = []
         if name in available:
             candidates.append(name)
+        # A Jira-supplied variant is adopted only with the strict
+        # "name - [tag]" shape and a restricted tag charset: the variant
+        # name is interpolated into the discovery JQL, and a Jira
+        # project admin controls picklist names (CWE-89/CWE-943). A tag
+        # like [x") OR (labels = "y] must be rejected, not quoted.
+        strict_variant = re.compile(
+            re.escape(name) + r" - \[" + _PICKLIST_TAG_CHARS + r"\]")
         variants = sorted(
             v for v in available
-            if v != name
-            and re.fullmatch(re.escape(name) + r" - \[[^\]]+\]", v))
+            if v != name and strict_variant.fullmatch(v))
+        rejected = sorted(
+            v for v in available
+            if v != name and not strict_variant.fullmatch(v)
+            and re.fullmatch(re.escape(name) + r" - \[.*\]", v))
+        if rejected:
+            _eprint(
+                f"WARNING: ignoring Jira picklist variant(s) of {name!r} "
+                "whose bracket tag carries unexpected characters: "
+                f"{', '.join(rejected)}. Only 'name - [tag]' variants "
+                "with letters, digits, spaces, dots, underscores and "
+                "dashes are adopted (JQL injection guard)."
+            )
         if variants:
             _eprint(
                 f"NOTE: including Jira picklist variant(s) of {name!r}: "
@@ -360,6 +384,17 @@ def reconcile_target_versions(server, user, token, config, constructed,
     return reconciled, info
 
 
+def _jql_quote(value: str) -> str:
+    """Quote a value as a single JQL string literal.
+
+    Backslash and double quote are escaped, so no value — including a
+    Jira-supplied picklist name — can terminate the literal and splice
+    extra JQL into the query (CWE-89/CWE-943).
+    """
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def _target_version_clause(jql_cfg: dict, versions: list):
     """Build the Target Version filter clause, or None when unconstrained.
 
@@ -371,9 +406,9 @@ def _target_version_clause(jql_cfg: dict, versions: list):
     """
     if not versions:
         if _requires_target_version_clause(jql_cfg):
-            return f'cf[10855] = "{_NO_TV_SENTINEL}"'
+            return f"cf[10855] = {_jql_quote(_NO_TV_SENTINEL)}"
         return None
-    version_list = ", ".join(f'"{v}"' for v in versions)
+    version_list = ", ".join(_jql_quote(v) for v in versions)
     clause = f"cf[10855] IN ({version_list})"
     if jql_cfg.get("include_blank_target_version"):
         clause = f"({clause} OR cf[10855] IS EMPTY)"

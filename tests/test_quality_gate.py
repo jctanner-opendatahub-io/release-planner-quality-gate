@@ -137,6 +137,34 @@ class TestBuildJql:
             in jql
         )
 
+    def test_target_version_clause_escapes_jql_metacharacters(self):
+        # CodeRabbit pre-merge check (CWE-89/CWE-943) defense in depth:
+        # even if a hostile name ever reached the clause, backslash and
+        # double quote are escaped so each value stays one quoted JQL
+        # literal and cannot splice extra clauses into the query. The
+        # escaping is JSON-string style, so json.dumps is the oracle.
+        clause = qg._target_version_clause({}, ['a"b\\c'])
+        assert clause == 'cf[10855] IN (' + json.dumps('a"b\\c') + ')'
+        evil = '3.8 GA RHOAI RELEASE - [x") OR (labels = "y]'
+        clause = qg._target_version_clause({}, [evil])
+        assert clause == 'cf[10855] IN (' + json.dumps(evil) + ')'
+        # Structural: every double quote inside the literal is escaped,
+        # so the injected boolean clause cannot terminate the string.
+        body = clause[len('cf[10855] IN ('):-1]
+        assert body[0] == '"' and body[-1] == '"'
+        inner = body[1:-1]
+        for i, ch in enumerate(inner):
+            if ch == '"':
+                assert inner[i - 1] == '\\'
+
+    def test_real_names_are_quoted_unchanged(self):
+        # Ordinary names (including the bracket tag) must survive the
+        # escaping untouched.
+        clause = qg._target_version_clause(
+            {}, ["3.8 GA RHOAI RELEASE - [SUMMIT]"])
+        assert clause == (
+            'cf[10855] IN ("3.8 GA RHOAI RELEASE - [SUMMIT]")'
+        )
 
     def test_blank_target_version_included_when_enabled(self, tmp_path):
         calendar_path = tmp_path / "cal.json"
@@ -424,6 +452,54 @@ class TestReconcileTargetVersions:
         assert got == []
         assert info["dropped"] == ["3.8 GA RHOAI RELEASE"]
         assert "dropping it from discovery" in capsys.readouterr().err
+
+    def test_jql_injection_variant_is_rejected_not_adopted(
+            self, tmp_path, capsys):
+        # CodeRabbit pre-merge check (CWE-89/CWE-943): a Jira project
+        # admin controls picklist names, and the adopted variant is
+        # interpolated into the discovery JQL. A tag like
+        # [x") OR (labels = "y] must be rejected loudly, never adopted;
+        # only the strict "name - [tag]" shape with a restricted tag
+        # charset passes.
+        malicious = '3.8 GA RHOAI RELEASE - [x") OR (labels = "y]'
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                malicious,
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        assert malicious not in got
+        assert malicious not in info["substituted"]
+        err = capsys.readouterr().err
+        assert "JQL injection guard" in err
+        assert "unexpected characters" in err
+
+    def test_real_world_tag_charsets_still_pass(self, tmp_path):
+        # The restricted charset must not narrow real tags: [SUMMIT],
+        # [Fast-2], dots and underscores are all in the safe set.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                "3.8 GA RHOAI RELEASE - [Fast-2]",
+                "3.8 GA RHOAI RELEASE - [Z.Stream_v2]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == [
+            "3.8 GA RHOAI RELEASE - [Fast-2]",
+            "3.8 GA RHOAI RELEASE - [SUMMIT]",
+            "3.8 GA RHOAI RELEASE - [Z.Stream_v2]",
+        ]
 
     def test_uncovered_cycle_excludes_fast_trains(self, tmp_path, capsys):
         # CodeRabbit: a Fast-N train for an uncovered cycle must not trip
