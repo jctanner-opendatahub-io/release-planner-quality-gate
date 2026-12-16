@@ -1,5 +1,7 @@
 """Tests for the release-calendar sync script (no network access)."""
 import json
+import os
+import stat
 import urllib.error
 
 import pytest
@@ -747,3 +749,115 @@ def test_authoritative_page_still_overwrites_committed_dates(calendar):
     ga = next(e for e in merged["events"] if e["version"] == "3.6")
     assert ga["codeFreeze"] == "2026-10-30"
     assert any("updated 3.6 GA codeFreeze" in c for c in changes)
+
+
+# ─── CodeRabbit round 2 on PR #16 ────────────────────────────────────────────
+
+def test_api_get_validates_final_joined_url_not_the_raw_cursor():
+    # CodeRabbit follow-up Major (CWE-200): a whitespace-prefixed
+    # scheme-relative cursor has no scheme for urlsplit, takes the
+    # relative-path branch, and urljoin turns it into an off-origin
+    # absolute URL. Only validating the FINAL joined URL catches it.
+    auth = Auth(bearer="token-value")
+    for cursor in (" //evil.example/next", "\t//evil.example/next",
+                   "  //evil.example/api/v7/x/?cursor=1"):
+        with pytest.raises(ProductPagesError, match="refusing"):
+            api_get("https://productpages.redhat.com", auth, cursor)
+
+
+def test_api_get_refuses_same_host_other_port_cursor(monkeypatch):
+    # An HTTPS cursor on the same host but a different port is a
+    # different origin: credentials must not go there either.
+    auth = Auth(bearer="token-value")
+    with pytest.raises(ProductPagesError, match="refusing"):
+        api_get("https://productpages.redhat.com", auth,
+                "https://productpages.redhat.com:8443/api/v7/x/?cursor=1")
+    # An explicit 443 matches the base URL's effective port and passes
+    # validation (the stubbed transport receives it).
+    seen = {}
+
+    def fake_http_json(url, auth, data=None, timeout=None):
+        seen["url"] = url
+        return {}
+
+    monkeypatch.setattr(upd, "_http_json", fake_http_json)
+    api_get("https://productpages.redhat.com", auth,
+            "https://productpages.redhat.com:443/api/v7/x/?cursor=1")
+    assert seen["url"].startswith("https://productpages.redhat.com:443/")
+
+
+def test_api_get_allows_same_origin_https_cursor(monkeypatch):
+    # Same-origin cursors (the normal DRF pagination case) still work.
+    auth = Auth(bearer="token-value")
+    seen = {}
+
+    def fake_http_json(url, auth, data=None, timeout=None):
+        seen["url"] = url
+        return {}
+
+    monkeypatch.setattr(upd, "_http_json", fake_http_json)
+    api_get("https://productpages.redhat.com", auth,
+            "https://productpages.redhat.com/api/v7/releases/?cursor=abc")
+    assert seen["url"] == (
+        "https://productpages.redhat.com/api/v7/releases/?cursor=abc")
+    # Relative paths also resolve and pass.
+    api_get("https://productpages.redhat.com", auth, "releases/")
+    assert seen["url"] == "https://productpages.redhat.com/api/v7/releases/"
+
+
+def test_authoritative_confirmation_of_predecessor_value_records_authority(
+        calendar):
+    # CodeRabbit round-2 Major: --releases rhai-3.8,rhai-3.7 folds the
+    # 3.8 page first, whose 3.7 predecessor row inserts the 3.7 GA
+    # codeFreeze without authority. When the authoritative 3.7 page then
+    # reports the SAME value, the field must become authoritative, so
+    # merge_calendar can replace the stale committed date.
+    calendar["events"].append(
+        {"version": "3.7", "event": "GA", "codeFreeze": "2027-01-29"})
+    new_events: dict = {}
+    new_auth: dict = {}
+    # 3.8 page first: 3.7 rows are predecessors, no authority recorded.
+    _merge_release_events(new_events, new_auth,
+                          {("3.7", "GA"): {"codeFreeze": "2027-02-05"}},
+                          "rhai-3.8", "rhai")
+    assert new_auth == {}
+    # 3.7 page second: same value, now authoritative.
+    _merge_release_events(new_events, new_auth,
+                          {("3.7", "GA"): {"codeFreeze": "2027-02-05"}},
+                          "rhai-3.7", "rhai")
+    assert new_auth[("3.7", "GA")] == {"codeFreeze"}
+    # The stale committed date must be replaced by the authoritative one.
+    merged, changes = merge_calendar(
+        calendar, new_events, ["rhai-3.8", "rhai-3.7"], "RHOAI", new_auth)
+    ga = next(e for e in merged["events"] if e["version"] == "3.7")
+    assert ga["codeFreeze"] == "2027-02-05"
+    assert any("updated 3.7 GA codeFreeze: 2027-01-29 -> 2027-02-05"
+               in c for c in changes)
+
+
+def test_write_calendar_preserves_existing_file_mode(tmp_path):
+    # mkstemp creates an owner-only file; the atomic replace must not
+    # drop group/other read bits a separate discovery user relies on...
+    calendar_path = tmp_path / "release-calendar.json"
+    calendar_path.write_text('{"events": []}\n', encoding="utf-8")
+    os.chmod(calendar_path, 0o640)
+    try:
+        upd._write_calendar(str(calendar_path), {"events": []})
+        assert stat.S_IMODE(os.stat(calendar_path).st_mode) == 0o640
+    finally:
+        os.chmod(calendar_path, 0o644)
+    # ...and must never make a private calendar more permissive.
+    os.chmod(calendar_path, 0o600)
+    try:
+        upd._write_calendar(str(calendar_path), {"events": []})
+        assert stat.S_IMODE(os.stat(calendar_path).st_mode) == 0o600
+    finally:
+        os.chmod(calendar_path, 0o644)
+
+
+def test_write_calendar_first_sync_keeps_private_default(tmp_path):
+    # No existing calendar: nothing to preserve, mkstemp's owner-only
+    # default is the safe choice.
+    calendar_path = tmp_path / "release-calendar.json"
+    upd._write_calendar(str(calendar_path), {"events": []})
+    assert stat.S_IMODE(os.stat(calendar_path).st_mode) == 0o600

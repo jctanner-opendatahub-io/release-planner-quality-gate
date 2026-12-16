@@ -64,6 +64,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -336,26 +337,50 @@ def _authenticate_kerberos(base_url: str, host: str | None = None) -> Auth:
 
 # ─── API calls ───────────────────────────────────────────────────────────────
 
+def _same_origin_https(base_url: str, url: str) -> bool:
+    """True when ``url`` is HTTPS and shares scheme, hostname and effective
+    port with ``base_url``.
+
+    Credentials must only ever go to the origin the user approved via
+    ``--base-url`` (CWE-200): not to another host, not over cleartext, and
+    not to another port.
+    """
+    try:
+        final = urllib.parse.urlsplit(url)
+        origin = urllib.parse.urlsplit(base_url)
+        final_port = final.port if final.port is not None else 443
+        origin_port = origin.port if origin.port is not None else 443
+    except ValueError:  # e.g. an out-of-range port in the URL
+        return False
+    return (
+        final.scheme.lower() == "https"
+        and final.scheme.lower() == origin.scheme.lower()
+        and (final.hostname or "").lower() == (origin.hostname or "").lower()
+        and final_port == origin_port
+    )
+
+
 def api_get(base_url: str, auth: Auth, path: str, params: dict[str, str] | None = None):
     """GET an API path (or an absolute pagination cursor URL) as JSON.
 
-    Absolute cursors are accepted only when they are HTTPS on the same
-    authority as ``base_url``: a same-host ``http://`` cursor would send
-    the bearer token or session cookie in cleartext, and the
-    ``--base-url`` allowlist must not be bypassable by a server-controlled
-    pagination URL.
+    Every request must resolve to HTTPS on the same origin (scheme,
+    hostname, effective port) as ``base_url``: a server-controlled
+    pagination cursor must not be able to send the bearer token or
+    session cookie in cleartext or off-origin. The FINAL joined URL is
+    validated immediately before ``_http_json``, not the raw cursor:
+    ``urljoin`` turns a whitespace-prefixed scheme-relative cursor such
+    as ``' //evil.example/next'`` into an off-origin absolute URL, so a
+    check of the cursor text alone is bypassable.
     """
     if urllib.parse.urlsplit(path).scheme:
         url = path
-        cursor = urllib.parse.urlsplit(url)
-        origin = urllib.parse.urlsplit(base_url)
-        if cursor.scheme != "https" or cursor.netloc != origin.netloc:
-            raise ProductPagesError(
-                f"refusing non-HTTPS or off-origin pagination URL: {url}")
     else:
         url = urllib.parse.urljoin(base_url + API_ROOT, path.lstrip("/"))
         if params:
             url += "?" + urllib.parse.urlencode(params)
+    if not _same_origin_https(base_url, url):
+        raise ProductPagesError(
+            f"refusing non-HTTPS or off-origin API URL: {url}")
     return _http_json(url, auth)
 
 
@@ -535,7 +560,9 @@ def _merge_release_events(new_events: dict[tuple[str, str], dict],
     authoritative values, so the calendar merge can keep a predecessor
     row from overwriting a committed date (a scoped ``--releases rhai-3.8``
     sync must not clobber 3.7's committed freezes via 3.7 rows mined off
-    the 3.8 page).
+    the 3.8 page). An authoritative page grants authority for every
+    field it reports, including one whose value merely confirms what a
+    predecessor page folded in earlier.
     """
     for key, dates in found.items():
         version, event = key
@@ -551,6 +578,14 @@ def _merge_release_events(new_events: dict[tuple[str, str], dict],
                 current[field] = value
                 if authoritative:
                     new_auth.setdefault(key, set()).add(field)
+            elif current[field] == value and authoritative:
+                # An authoritative page confirming an already-folded value
+                # still grants authority for that field: a predecessor page
+                # may have inserted the same value first (e.g. the 3.8 page
+                # reporting the 3.7 freeze before the 3.7 page does), and
+                # the calendar merge must be able to replace a committed
+                # date that the predecessor happened to match.
+                new_auth.setdefault(key, set()).add(field)
             elif current[field] != value and authoritative:
                 print(f"  note: {release} overrides {version} {event} {field}: "
                       f"{current[field]} -> {value}", file=sys.stderr)
@@ -680,7 +715,15 @@ def merge_calendar(calendar: dict, new_events: dict[tuple[str, str], dict],
 
 
 def _write_calendar(path: str, calendar: dict) -> None:
-    """Write the calendar atomically: temp sibling file + os.replace."""
+    """Write the calendar atomically: temp sibling file + os.replace.
+
+    The temp file inherits the existing calendar's mode: ``mkstemp``
+    creates an owner-only file, and the atomic replace would otherwise
+    silently drop group/other read bits that a separate discovery user
+    may rely on. A calendar that does not exist yet keeps mkstemp's
+    private default, and an existing private calendar is never made
+    more permissive.
+    """
     payload = json.dumps(calendar, indent=2, ensure_ascii=False) + "\n"
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".release-calendar-",
@@ -688,6 +731,10 @@ def _write_calendar(path: str, calendar: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
+        try:
+            os.chmod(tmp_path, stat.S_IMODE(os.stat(path).st_mode))
+        except FileNotFoundError:
+            pass  # first sync: no existing mode to preserve
         os.replace(tmp_path, path)
     except BaseException:
         try:
