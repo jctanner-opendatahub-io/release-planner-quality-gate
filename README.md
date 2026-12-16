@@ -69,7 +69,23 @@ QG1 discovers candidates with:
 
 It excludes Closed, Resolved, and Cancelled issues and limits Target Version to
 release-calendar events whose code freeze is still in the future. The calendar
-expands to RHOAI, RHAII, and RHELAI picklist values.
+expands to RHOAI, RHAII, and RHELAI picklist values, then the expanded names
+are reconciled against the Target Version picklists Jira actually has (one
+`GET /project/{key}/versions` per configured project): exact matches are
+kept; names are extended with the Jira picklists that add the bracket-tag
+suffix (`name + " - […]"`, e.g. `3.8 GA RHOAI RELEASE` → `3.8 GA RHOAI
+RELEASE - [SUMMIT]`), and both spellings are kept when they coexist, so
+issues holding either stay discoverable; other unrecognized shapes are
+dropped with a loud warning — Jira silently ignores unknown names in the
+JQL `IN` clause, so without this a picklist rename would darken discovery
+without any error. Archived picklists never satisfy a match, and picklists
+for cycles the calendar does not cover trigger a reverse-coverage warning
+(the failure shape that darkened 99 3.8-targeted Features while the
+calendar was still valid). If the picklist fetch itself fails, the run
+degrades to the calendar-expanded names with a warning, and the outcome is
+recorded in the run artifact's `discovery` block. The explicit
+`target_versions` override bypasses reconciliation and is used as written
+(bare `3.*` entries are still expanded; emergency scope-narrowing).
 
 Features with a blank Target Version are also in scope
 (`include_blank_target_version`), so a Feature missing that field gets a gate
@@ -151,12 +167,41 @@ Two production incidents ran **green while doing nothing**: the stale-calendar w
 |---|---|---|
 | 2 | `GET /rest/api/3/myself` rejected the credentials at startup | Dead/rotated token; search would silently return zero issues as anonymous |
 | 3 | Discovery returned 0 issues while the release calendar resolves ≥1 target version | Credentials lost visibility, or Jira search is degraded — anomalous with a live calendar |
-| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired; discovery fail-closed to the never-match sentinel — update `config/release-calendar.json` |
+| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired (fail-closed to the never-match sentinel — update `config/release-calendar.json`), the calendar file missing/unreadable (check `jql.calendar_path` and read access), **or** every in-window picklist was dropped by reconciliation: Jira has none of the matching Target Versions (renamed or unsynced — the message names them) |
 | 5 | `--issue KEY` not found or not visible to these credentials | Single-issue mode |
 
 Zero-issue `run-data.json` is still written (and pushed to the archive) before exiting, so the audit trail is unchanged — only the exit status and stderr now tell the truth.
 
 **Degraded output (exit 0):** if stdout fails while printing the end-of-run summary — e.g. a non-blocking fd whose pipe buffer fills (the 2026-11-20 → 2026-12-03 crash window) — the run prints one `WARNING: summary output failed (...)` line to stderr, redirects stdout to a discard sink, and continues: `run-data.json` is already on disk and all labels/comments are still applied. The job stays green because the artifact and the Jira writes are the product; the summary can be rebuilt from the artifact. Error-path stderr diagnostics are likewise best-effort and can never abort the write loop.
+
+## Updating the Release Calendar
+
+Discovery only finds Target Versions whose **code freeze is still in the future**, resolved from `config/release-calendar.json`. A release cycle missing from that file falls out of discovery: issues targeting it are invisible to the gate, and once no in-window cycle remains at all, discovery fail-closes to a never-match Target Version clause, every run reports `No issues found to evaluate.`, and the batch exits 4 (see [Failure modes](#failure-modes-loud-exits)). The nightly reverse-coverage warning names unreleased Jira picklists the calendar does not cover. Re-sync the calendar whenever a new cycle starts planning or dates move:
+
+```bash
+uv run python scripts/update_release_calendar.py --dry-run   # preview changes
+uv run python scripts/update_release_calendar.py             # write the file
+```
+
+The script reads the RHOAI planning-freeze / code-freeze / release milestones straight from [Product Pages](https://productpages.redhat.com) (API v7), the system of record for release schedules. Authentication, in order of precedence (the first that applies wins):
+
+1. `PRODUCTPAGES_TOKEN` — a raw access token sent as a Bearer header.
+2. `PRODUCTPAGES_CLIENT_ID` + `PRODUCTPAGES_CLIENT_SECRET` — an EmployeeIDP service account (client_credentials grant), for automation. Request one through IT's SSO service account form (Production environment).
+3. **Kerberos ticket** (fallback when no credential env vars are set) — just `kinit` first; the script rides the Product Pages OIDC login flow with SPNEGO via `curl --negotiate`.
+
+`--base-url` must be HTTPS on an approved Product Pages host (default allowlist: `productpages.redhat.com`, `pp.engineering.redhat.com`; extend via `PRODUCTPAGES_ALLOWED_HOSTS`) so credentials are never sent over cleartext or to an unexpected host.
+
+Behavior notes:
+
+- Events are keyed by `(version, event)`; releases fetched from Product Pages are added or updated, and everything else (including hand-adjusted historical rows) is left untouched. A date Product Pages does not carry never overwrites an existing value — and a previously reported milestone that vanishes from the fetch is called out in the output.
+- Rows from a release page that belong to a different version (predecessor milestones copied onto later pages) are non-authoritative: they only fill gaps, never override.
+- Dates in Product Pages move as schedules slip — the printed change list (and your git diff) is the review surface. Commit the regenerated file like any other config change.
+- Draft and invalid schedule rows are ignored; non-ISO dates and malformed rows are skipped with a warning; freeze spans use the last day; release dates come only from the top-level `jira-sync` rows.
+- The calendar is written atomically, so an interrupted run cannot truncate it. If nothing at all can be extracted, the script exits 2 (use `--allow-empty` to downgrade) rather than claiming the calendar is current.
+- `generatedAt` / `sync.ranAt` record the last run that changed content; a provenance change (different releases or product line) also counts as a change so the sync block converges.
+- The calendar refuses to sync a different `--product-line` over one already synced (events are keyed by `(version, event)` only — pass `--force-product-line` to override). `--releases rhai-3.7` syncs a single release.
+
+The gate itself also fails loudly: a zero-issue batch run exits 4 when the calendar resolves no future code freeze (see [Failure modes](#failure-modes-loud-exits)), a CI guard test (`test_release_calendar.py`) requires the committed calendar to always contain a code freeze ≥ 30 days out — so an exhausted calendar turns red instead of silently evaluating nothing — and each nightly batch run prints a stderr warning once the calendar's last future code freeze is within 30 days, so the job trace shows the cliff coming.
 
 ## Testing
 
@@ -175,6 +220,7 @@ config/pipeline-settings.yaml  Active seven + retired definitions
 scripts/quality_gate.py        Orchestrator
 scripts/checks/                Check framework and implementations
 scripts/release_calendar.py    Target Version resolution
+scripts/update_release_calendar.py  Rebuild release-calendar.json from Product Pages
 scripts/report.py              JSON + YAML artifacts
 tests/                         Unit and integration coverage
 ```

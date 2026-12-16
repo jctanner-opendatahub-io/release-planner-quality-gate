@@ -137,6 +137,34 @@ class TestBuildJql:
             in jql
         )
 
+    def test_target_version_clause_escapes_jql_metacharacters(self):
+        # CodeRabbit pre-merge check (CWE-89/CWE-943) defense in depth:
+        # even if a hostile name ever reached the clause, backslash and
+        # double quote are escaped so each value stays one quoted JQL
+        # literal and cannot splice extra clauses into the query. The
+        # escaping is JSON-string style, so json.dumps is the oracle.
+        clause = qg._target_version_clause({}, ['a"b\\c'])
+        assert clause == 'cf[10855] IN (' + json.dumps('a"b\\c') + ')'
+        evil = '3.8 GA RHOAI RELEASE - [x") OR (labels = "y]'
+        clause = qg._target_version_clause({}, [evil])
+        assert clause == 'cf[10855] IN (' + json.dumps(evil) + ')'
+        # Structural: every double quote inside the literal is escaped,
+        # so the injected boolean clause cannot terminate the string.
+        body = clause[len('cf[10855] IN ('):-1]
+        assert body[0] == '"' and body[-1] == '"'
+        inner = body[1:-1]
+        for i, ch in enumerate(inner):
+            if ch == '"':
+                assert inner[i - 1] == '\\'
+
+    def test_real_names_are_quoted_unchanged(self):
+        # Ordinary names (including the bracket tag) must survive the
+        # escaping untouched.
+        clause = qg._target_version_clause(
+            {}, ["3.8 GA RHOAI RELEASE - [SUMMIT]"])
+        assert clause == (
+            'cf[10855] IN ("3.8 GA RHOAI RELEASE - [SUMMIT]")'
+        )
 
     def test_blank_target_version_included_when_enabled(self, tmp_path):
         calendar_path = tmp_path / "cal.json"
@@ -216,6 +244,592 @@ class TestBuildJql:
         config = load_config()
         with pytest.raises(ValueError, match="not a configured discovery scope"):
             build_jql(config, project_filter="NOTAPROJECT")
+
+    def test_resolved_versions_override_offline_resolution(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text('{"events":[]}')
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        # The reconciled names win even though the calendar resolves none.
+        jql = build_jql(
+            config,
+            resolved_versions=["3.8 GA RHOAI RELEASE - [SUMMIT]"],
+        )
+        assert 'cf[10855] IN ("3.8 GA RHOAI RELEASE - [SUMMIT]")' in jql
+
+    def test_empty_resolved_versions_fail_closed(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text(
+            '{"events":[{"version":"3.8","event":"GA",'
+            '"codeFreeze":"2027-04-23"}]}'
+        )
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        # Reconciliation dropped every name (no matching Jira picklist):
+        # the JQL must fail closed to the sentinel, never scan the backlog.
+        jql = build_jql(config, resolved_versions=[])
+        assert "__qg1-no-discovery-target-versions__" in jql
+
+
+class TestReconcileTargetVersions:
+    """Runtime validation of calendar-expanded names against Jira.
+
+    Jira silently ignores unknown names in a ``cf[...] IN (...)`` clause,
+    so a picklist rename (3.8 GA RHOAI RELEASE → 3.8 GA RHOAI RELEASE -
+    [SUMMIT]) darkens discovery without an error — the strat-creator
+    #128 failure class, applied to QG1.
+    """
+
+    def _config(self, tmp_path, explicit=None):
+        settings = {
+            "jql": {
+                "scopes": [
+                    {"project": "RHAISTRAT", "issuetypes": ["Feature"]},
+                ],
+                "target_versions_from_calendar": True,
+                "calendar_path": str(tmp_path / "cal.json"),
+            }
+        }
+        if explicit is not None:
+            settings["jql"]["target_versions"] = explicit
+        return settings
+
+    def _versions(self, *names, released=False, archived=False):
+        return {
+            n: {"name": n, "released": released, "archived": archived,
+                "releaseDate": None}
+            for n in names
+        }
+
+    def test_exact_names_are_kept(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"],
+            )
+        assert got == ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHAII RELEASE"]
+        assert info["dropped"] == []
+        assert info["substituted"] == []
+        assert info["degraded"] is False
+
+    def test_tagged_variant_is_substituted_when_exact_missing(
+            self, tmp_path, capsys):
+        # 3.8 GA RHOAI exists in Jira only as the "- [SUMMIT]" variant.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 EA1 RHOAI RELEASE",
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                "3.8 GA RHAII RELEASE",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.8 GA RHOAI RELEASE"],
+            )
+        assert got == [
+            "3.8 EA1 RHOAI RELEASE",
+            "3.8 GA RHOAI RELEASE - [SUMMIT]",
+        ]
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in info["substituted"]
+        err = capsys.readouterr().err
+        assert "variant(s)" in err
+        assert "3.8 GA RHOAI RELEASE" in err
+
+    def test_exact_and_variant_coexist_both_kept(self, tmp_path, capsys):
+        # Review round-1 should-fix: when the plain picklist is (re)added
+        # next to the [SUMMIT] one, holders of either spelling must stay
+        # discoverable — the exact match must not silently suppress the
+        # variant.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE",
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == [
+            "3.8 GA RHOAI RELEASE",
+            "3.8 GA RHOAI RELEASE - [SUMMIT]",
+        ]
+        assert "variant(s)" in capsys.readouterr().err
+
+    def test_non_tag_suffixed_names_are_dropped_loudly(
+            self, tmp_path, capsys):
+        # Only the documented "- [tag]" suffix shape is substituted; any
+        # other extension is dropped with a warning rather than guessed.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE EXTRA",
+                "3.8 GA RHOAI RELEASE-SUMMIT",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == []
+        assert info["dropped"] == ["3.8 GA RHOAI RELEASE"]
+        assert "dropping it from discovery" in capsys.readouterr().err
+
+    def test_archived_picklists_never_satisfy_a_match(self, tmp_path):
+        # A renamed-then-archived old name must not silently suppress its
+        # replacement (review round-1: the one silent path left).
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE", archived=True) | self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT]"),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+
+    def test_archived_entry_cannot_shadow_active_name_across_projects(self):
+        # CodeRabbit Major: the same picklist name in two projects was
+        # last-writer-wins; an archived AIPCC entry would overwrite an
+        # active RHAISTRAT entry and the archived filter would then drop
+        # the valid name entirely. Archived entries are excluded per
+        # project BEFORE the merge now.
+        payloads = {
+            "/project/RHAISTRAT/versions": [
+                {"name": "3.8 GA RHOAI RELEASE", "archived": False},
+            ],
+            "/project/AIPCC/versions": [
+                {"name": "3.8 GA RHOAI RELEASE", "archived": True},
+            ],
+        }
+
+        def fake_api_call(server, path, user, token):
+            assert path in payloads, path
+            return payloads[path]
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            got = qg.fetch_project_versions(
+                "https://jira.example", "u", "t",
+                ["RHAISTRAT", "AIPCC"])
+        assert got == {"3.8 GA RHOAI RELEASE":
+                       {"name": "3.8 GA RHOAI RELEASE", "archived": False}}
+
+    def test_variant_match_requires_complete_bracket_tag(
+            self, tmp_path, capsys):
+        # CodeRabbit: unclosed or trailing-text tags must not be adopted.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT",
+                "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == []
+        assert info["dropped"] == ["3.8 GA RHOAI RELEASE"]
+        err = capsys.readouterr().err
+        assert "dropping it from discovery" in err
+        # unclosed/trailing shapes are named in the malformed warning,
+        # as distinct rejected-list entries (CodeRabbit round 3). The
+        # unclosed string is a prefix of the trailing one, so assert
+        # the exact joined list rather than loose substring checks.
+        expected_rejected = ", ".join(sorted([
+            "3.8 GA RHOAI RELEASE - [SUMMIT",
+            "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA",
+        ]))
+        assert f": {expected_rejected}. Issues" in err
+
+    def test_jql_injection_variant_is_rejected_not_adopted(
+            self, tmp_path, capsys):
+        # CodeRabbit pre-merge check (CWE-89/CWE-943): a Jira project
+        # admin controls picklist names, and the adopted variant is
+        # interpolated into the discovery JQL. A tag like
+        # [x") OR (labels = "y] must be rejected loudly, never adopted;
+        # only the strict "name - [tag]" shape with a restricted tag
+        # charset passes.
+        malicious = '3.8 GA RHOAI RELEASE - [x") OR (labels = "y]'
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                malicious,
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        assert malicious not in got
+        assert malicious not in info["substituted"]
+        err = capsys.readouterr().err
+        assert "JQL injection guard" in err
+        assert "malformed" in err
+
+    def test_malformed_variant_warned_when_exact_sibling_exists(
+            self, tmp_path, capsys):
+        # CodeRabbit round 3 (PR #16): an exact picklist name must not
+        # silence the malformed-variant warning — the exact match
+        # suppresses the no-match warning, and the trailing-text shape
+        # fell outside the old endswith-"]" rejected pattern, so
+        # "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA" was dropped silently.
+        malformed = "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA"
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE",
+                malformed,
+                "3.8 GA RHOAI RELEASE - []",
+                "3.8 GA RHOAI RELEASE - [",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE"]
+        assert malformed not in got
+        assert info["substituted"] == []
+        err = capsys.readouterr().err
+        assert "malformed Jira picklist variant" in err
+        # the empty-tag and bare-bracket shapes are rejected too
+        # (squad review E2); the bare-bracket name is a prefix of the
+        # trailing-text one, so assert the exact joined list
+        expected_rejected = ", ".join(sorted([
+            malformed,
+            "3.8 GA RHOAI RELEASE - []",
+            "3.8 GA RHOAI RELEASE - [",
+        ]))
+        assert f": {expected_rejected}. Issues" in err
+        # the exact match must keep the no-match warning from firing
+        assert "dropping it from discovery" not in err
+        # one malformed warning line; the trailing-text name appears
+        # exactly once
+        assert err.count("ignoring malformed Jira picklist variant") == 1
+        assert err.count(malformed) == 1
+
+    def test_malformed_variant_warned_when_valid_tagged_sibling_exists(
+            self, tmp_path, capsys):
+        # Same gap with a valid sibling: unclosed tags and trailing
+        # text are warned alongside the adopted valid variant, and the
+        # valid adoption is unchanged.
+        unclosed = "3.8 GA RHOAI RELEASE - [SUMMIT"
+        trailing = "3.8 GA RHOAI RELEASE - [Fast-2] PILOT"
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                unclosed,
+                trailing,
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        assert info["substituted"] == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        err = capsys.readouterr().err
+        assert "malformed Jira picklist variant" in err
+        # pin the unclosed shape inside the rejected list: the NOTE
+        # line for the valid sibling contains the unclosed string as a
+        # substring, so assert the exact joined list instead (squad
+        # review E1 — a loose "unclosed in err" would pass even if
+        # unclosed tags stopped being reported)
+        expected_rejected = ", ".join(sorted([unclosed, trailing]))
+        assert f": {expected_rejected}. Issues" in err
+        assert "dropping it from discovery" not in err
+        # one malformed-variant warning (no duplicate warnings); the
+        # valid sibling still gets its NOTE line
+        assert err.count("ignoring malformed Jira picklist variant") == 1
+        assert err.count(trailing) == 1
+        assert "NOTE: including Jira picklist variant(s)" in err
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in err
+
+    def test_prefix_sharing_neighbor_is_not_warned_as_malformed(
+            self, tmp_path, capsys):
+        # Squad review E3: a picklist whose stem merely extends the
+        # constructed name (RELEASEX, no " - [" separator) is not a
+        # bracket-prefixed variant of it and must not be warned about.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE",
+                "3.8 GA RHOAI RELEASEX - [SUMMIT]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE"]
+        assert "malformed" not in capsys.readouterr().err
+
+    def test_real_world_tag_charsets_still_pass(self, tmp_path, capsys):
+        # The restricted charset must not narrow real tags: [SUMMIT],
+        # [Fast-2], dots and underscores are all in the safe set.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                "3.8 GA RHOAI RELEASE - [Fast-2]",
+                "3.8 GA RHOAI RELEASE - [Z.Stream_v2]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == [
+            "3.8 GA RHOAI RELEASE - [Fast-2]",
+            "3.8 GA RHOAI RELEASE - [SUMMIT]",
+            "3.8 GA RHOAI RELEASE - [Z.Stream_v2]",
+        ]
+        # squad review E4: none of the real-world tags may trip the
+        # malformed warning
+        assert "malformed" not in capsys.readouterr().err
+
+    def test_uncovered_cycle_excludes_fast_trains(self, tmp_path, capsys):
+        # CodeRabbit: a Fast-N train for an uncovered cycle must not trip
+        # the reverse-coverage warning; only the calendar EA/GA grammar
+        # counts.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 EA1 RHOAI RELEASE",
+                "3.9 EA1 RHOAI RELEASE",
+                "3.9 [Fast-2] RHAII RELEASE",
+                "3.9 [Fast-1] RHAII RELEASE - [SUMMIT]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        err = capsys.readouterr().err
+        assert "3.9 EA1 RHOAI RELEASE" in err
+        assert "Fast" not in err
+
+    def test_degraded_paths_report_resolved_count(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            side_effect=urllib.error.URLError("dns"),
+        ):
+            _, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        assert info["degraded"] is True
+        assert info["resolved"] == 1
+
+    def test_uncovered_cycle_picklists_warn(self, tmp_path, capsys):
+        # Reverse coverage: Jira gains 3.9 picklists while the calendar
+        # has no 3.9 events — the actual CC-93 failure shape.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.7 EA1 RHOAI RELEASE",
+                "3.8 EA1 RHOAI RELEASE",
+                "3.9 EA1 RHOAI RELEASE",
+                "3.9 GA RHOAI RELEASE - [SUMMIT]",
+                "3.7 [Fast-2] RHAII RELEASE",   # covered cycle: no warn
+                "2.25.14 GA RHOAI",             # not a RELEASE picklist
+                "rhai-3.9",                     # obsolete prefix
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.7 EA1 RHOAI RELEASE", "3.8 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.7 EA1 RHOAI RELEASE", "3.8 EA1 RHOAI RELEASE"]
+        err = capsys.readouterr().err
+        assert "unreleased Target Version picklists" in err
+        assert "3.9 EA1 RHOAI RELEASE" in err
+        assert "3.9 GA RHOAI RELEASE - [SUMMIT]" in err
+        assert "Fast-2" not in err
+        assert "2.25.14" not in err
+
+    def test_missing_name_is_dropped_with_warning(self, tmp_path, capsys):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions("3.9 EA1 RHOAI RELEASE"),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config,
+                ["3.8 EA1 RHOAI RELEASE", "3.9 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.9 EA1 RHOAI RELEASE"]
+        assert info["dropped"] == ["3.8 EA1 RHOAI RELEASE"]
+        err = capsys.readouterr().err
+        assert "dropping it from discovery" in err
+        assert "3.8 EA1 RHOAI RELEASE" in err
+
+    def test_fetch_failure_degrades_to_constructed(self, tmp_path, capsys):
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            side_effect=urllib.error.URLError("dns"),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.8 EA1 RHOAI RELEASE"]
+        assert info["degraded"] is True
+        assert "without validation" in capsys.readouterr().err
+
+    def test_explicit_target_versions_kept_literal(self, tmp_path):
+        config = self._config(
+            tmp_path, explicit=["3.9 EA1 RHOAI RELEASE"])
+        with patch.object(qg, "fetch_project_versions") as fetch:
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.9 EA1 RHOAI RELEASE"],
+            )
+        assert got == ["3.9 EA1 RHOAI RELEASE"]
+        assert info["resolved"] == 1
+        fetch.assert_not_called()
+
+    def test_empty_constructed_short_circuits(self, tmp_path):
+        config = self._config(tmp_path)
+        with patch.object(qg, "fetch_project_versions") as fetch:
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, [])
+        assert got == []
+        assert info["constructed"] == 0
+        fetch.assert_not_called()
+
+    def test_project_filter_narrows_fetch(self, tmp_path):
+        config = self._config(tmp_path)
+
+        def fake_fetch(server, user, token, projects):
+            assert projects == ["AIPCC"], projects
+            return self._versions("3.8 EA1 RHOAI RELEASE")
+
+        with patch.object(qg, "fetch_project_versions",
+                          side_effect=fake_fetch):
+            qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 EA1 RHOAI RELEASE"],
+                project_filter="AIPCC")
+
+    def test_fetch_project_versions_reads_versions_endpoint(self):
+        # Jira Cloud serves the versions endpoint as a plain array —
+        # verified live against a 225-version project.
+        def fake_api_call(server, path, user, token):
+            assert path == "/project/RHAISTRAT/versions", path
+            return [{"name": "3.8 GA RHOAI RELEASE - [SUMMIT]"},
+                    {"name": "  "}, {"name": None}]
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            got = qg.fetch_project_versions(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in got
+        assert len(got) == 1
+
+    def test_fetch_project_versions_pages_paged_shape(self):
+        pages = [
+            {"values": [{"name": f"v{i}"} for i in range(50)],
+             "maxResults": 50, "startAt": 0, "isLast": False},
+            {"values": [{"name": "v50"}],
+             "maxResults": 50, "startAt": 50, "isLast": True},
+        ]
+        calls = []
+
+        def fake_api_call(server, path, user, token):
+            calls.append(path)
+            return pages[len(calls) - 1]
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            got = qg.fetch_project_versions(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
+        assert "v0" in got and "v50" in got and len(got) == 51
+        assert calls[1] == "/project/RHAISTRAT/versions?startAt=50&maxResults=50"
+
+    def test_fetch_project_versions_falls_back_to_project_payload(self):
+        # jira-emulator has no /project/{key}/versions route (404); the
+        # versions embedded in the project payload are used instead.
+        payloads = {
+            "/project/RHAISTRAT": {
+                "versions": [
+                    {"name": "3.8 GA RHOAI RELEASE - [SUMMIT]"},
+                    {"name": "  "},
+                    {"name": None},
+                ],
+            },
+            "/project/AIPCC": {"versions": []},
+        }
+
+        def fake_api_call(server, path, user, token):
+            if path.endswith("/versions"):
+                raise urllib.error.HTTPError(
+                    f"https://jira.example/rest/api/3{path}", 404,
+                    "err", {}, None)
+            assert path in payloads, path
+            return payloads[path]
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            got = qg.fetch_project_versions(
+                "https://jira.example", "u", "t",
+                ["RHAISTRAT", "AIPCC"])
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in got
+        assert len(got) == 1
+
+    def test_missing_versions_key_is_a_fetch_error_not_an_empty_project(
+            self):
+        # Review round-1 should-fix: a payload without "versions" must
+        # degrade (warning + constructed names), never read as "project
+        # has no picklists" and silently drop every name.
+        def fake_api_call(server, path, user, token):
+            if path.endswith("/versions"):
+                raise urllib.error.HTTPError(
+                    f"https://jira.example/rest/api/3{path}", 404,
+                    "err", {}, None)
+            return {"key": "RHAISTRAT"}  # no "versions" member
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call):
+            with pytest.raises(ValueError):
+                qg.fetch_project_versions(
+                    "https://jira.example", "u", "t", ["RHAISTRAT"])
+
+    def test_fetch_project_versions_propagates_auth_errors(self):
+        def fake_api_call(server, path, user, token):
+            raise urllib.error.HTTPError(
+                f"https://jira.example/rest/api/3{path}", 403,
+                "err", {}, None)
+
+        with patch.object(qg, "api_call_with_retry",
+                          side_effect=fake_api_call), \
+                pytest.raises(urllib.error.HTTPError):
+            qg.fetch_project_versions(
+                "https://jira.example", "u", "t", ["RHAISTRAT"])
 
 
 class TestDiscoveryLimits:
@@ -891,6 +1505,12 @@ class TestMainObservationSeam:
         monkeypatch.setattr(qg, "validate_active_checks", lambda *a, **k: None)
         monkeypatch.setattr(qg, "require_env", lambda: ("s", "u", "t"))
         monkeypatch.setattr(qg, "verify_credentials", lambda *a, **k: None)
+        # Batch mode reconciles picklists before discovery; the server
+        # here is the placeholder "s", so stub the fetch (and keep the
+        # test network-free).
+        monkeypatch.setattr(
+            qg, "fetch_project_versions",
+            lambda *a, **k: {"3.9 EA1 RHOAI RELEASE": {"name": "x"}})
         monkeypatch.setattr(qg, "discover_issues", lambda *a, **k: [issue])
         monkeypatch.setattr(
             qg, "evaluate_issue",
