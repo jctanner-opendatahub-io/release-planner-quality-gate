@@ -451,7 +451,17 @@ class TestReconcileTargetVersions:
             )
         assert got == []
         assert info["dropped"] == ["3.8 GA RHOAI RELEASE"]
-        assert "dropping it from discovery" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "dropping it from discovery" in err
+        # unclosed/trailing shapes are named in the malformed warning,
+        # as distinct rejected-list entries (CodeRabbit round 3). The
+        # unclosed string is a prefix of the trailing one, so assert
+        # the exact joined list rather than loose substring checks.
+        expected_rejected = ", ".join(sorted([
+            "3.8 GA RHOAI RELEASE - [SUMMIT",
+            "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA",
+        ]))
+        assert f": {expected_rejected}. Issues" in err
 
     def test_jql_injection_variant_is_rejected_not_adopted(
             self, tmp_path, capsys):
@@ -478,9 +488,108 @@ class TestReconcileTargetVersions:
         assert malicious not in info["substituted"]
         err = capsys.readouterr().err
         assert "JQL injection guard" in err
-        assert "unexpected characters" in err
+        assert "malformed" in err
 
-    def test_real_world_tag_charsets_still_pass(self, tmp_path):
+    def test_malformed_variant_warned_when_exact_sibling_exists(
+            self, tmp_path, capsys):
+        # CodeRabbit round 3 (PR #16): an exact picklist name must not
+        # silence the malformed-variant warning — the exact match
+        # suppresses the no-match warning, and the trailing-text shape
+        # fell outside the old endswith-"]" rejected pattern, so
+        # "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA" was dropped silently.
+        malformed = "3.8 GA RHOAI RELEASE - [SUMMIT] EXTRA"
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE",
+                malformed,
+                "3.8 GA RHOAI RELEASE - []",
+                "3.8 GA RHOAI RELEASE - [",
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE"]
+        assert malformed not in got
+        assert info["substituted"] == []
+        err = capsys.readouterr().err
+        assert "malformed Jira picklist variant" in err
+        # the empty-tag and bare-bracket shapes are rejected too
+        # (squad review E2); the bare-bracket name is a prefix of the
+        # trailing-text one, so assert the exact joined list
+        expected_rejected = ", ".join(sorted([
+            malformed,
+            "3.8 GA RHOAI RELEASE - []",
+            "3.8 GA RHOAI RELEASE - [",
+        ]))
+        assert f": {expected_rejected}. Issues" in err
+        # the exact match must keep the no-match warning from firing
+        assert "dropping it from discovery" not in err
+        # one malformed warning line; the trailing-text name appears
+        # exactly once
+        assert err.count("ignoring malformed Jira picklist variant") == 1
+        assert err.count(malformed) == 1
+
+    def test_malformed_variant_warned_when_valid_tagged_sibling_exists(
+            self, tmp_path, capsys):
+        # Same gap with a valid sibling: unclosed tags and trailing
+        # text are warned alongside the adopted valid variant, and the
+        # valid adoption is unchanged.
+        unclosed = "3.8 GA RHOAI RELEASE - [SUMMIT"
+        trailing = "3.8 GA RHOAI RELEASE - [Fast-2] PILOT"
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE - [SUMMIT]",
+                unclosed,
+                trailing,
+            ),
+        ):
+            got, info = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        assert info["substituted"] == ["3.8 GA RHOAI RELEASE - [SUMMIT]"]
+        err = capsys.readouterr().err
+        assert "malformed Jira picklist variant" in err
+        # pin the unclosed shape inside the rejected list: the NOTE
+        # line for the valid sibling contains the unclosed string as a
+        # substring, so assert the exact joined list instead (squad
+        # review E1 — a loose "unclosed in err" would pass even if
+        # unclosed tags stopped being reported)
+        expected_rejected = ", ".join(sorted([unclosed, trailing]))
+        assert f": {expected_rejected}. Issues" in err
+        assert "dropping it from discovery" not in err
+        # one malformed-variant warning (no duplicate warnings); the
+        # valid sibling still gets its NOTE line
+        assert err.count("ignoring malformed Jira picklist variant") == 1
+        assert err.count(trailing) == 1
+        assert "NOTE: including Jira picklist variant(s)" in err
+        assert "3.8 GA RHOAI RELEASE - [SUMMIT]" in err
+
+    def test_prefix_sharing_neighbor_is_not_warned_as_malformed(
+            self, tmp_path, capsys):
+        # Squad review E3: a picklist whose stem merely extends the
+        # constructed name (RELEASEX, no " - [" separator) is not a
+        # bracket-prefixed variant of it and must not be warned about.
+        config = self._config(tmp_path)
+        with patch.object(
+            qg, "fetch_project_versions",
+            return_value=self._versions(
+                "3.8 GA RHOAI RELEASE",
+                "3.8 GA RHOAI RELEASEX - [SUMMIT]",
+            ),
+        ):
+            got, _ = qg.reconcile_target_versions(
+                None, None, None, config, ["3.8 GA RHOAI RELEASE"],
+            )
+        assert got == ["3.8 GA RHOAI RELEASE"]
+        assert "malformed" not in capsys.readouterr().err
+
+    def test_real_world_tag_charsets_still_pass(self, tmp_path, capsys):
         # The restricted charset must not narrow real tags: [SUMMIT],
         # [Fast-2], dots and underscores are all in the safe set.
         config = self._config(tmp_path)
@@ -500,6 +609,9 @@ class TestReconcileTargetVersions:
             "3.8 GA RHOAI RELEASE - [SUMMIT]",
             "3.8 GA RHOAI RELEASE - [Z.Stream_v2]",
         ]
+        # squad review E4: none of the real-world tags may trip the
+        # malformed warning
+        assert "malformed" not in capsys.readouterr().err
 
     def test_uncovered_cycle_excludes_fast_trains(self, tmp_path, capsys):
         # CodeRabbit: a Fast-N train for an uncovered cycle must not trip

@@ -270,7 +270,10 @@ def reconcile_target_versions(server, user, token, config, constructed,
       tag suffix ``name + " - [...]"`` (both are kept when they coexist,
       so issues holding either spelling stay discoverable);
     - dropped (with a loud warning) when nothing matches, because the
-      never-matching name contributes nothing but silence.
+      never-matching name contributes nothing but silence;
+    - malformed bracket-prefixed variants (bad tag charset, unclosed
+      tag, trailing text) are never adopted but always warned about,
+      even when an exact or valid-tagged sibling exists.
 
     Also warns (reverse-coverage) when Jira holds unreleased picklists
     for cycles the calendar does not cover.
@@ -348,17 +351,33 @@ def reconcile_target_versions(server, user, token, config, constructed,
         variants = sorted(
             v for v in available
             if v != name and strict_variant.fullmatch(v))
+        # Malformed variants are detected separately from adoption:
+        # anything bracket-prefixed that the strict matcher rejects
+        # (bad tag charset, unclosed tag, trailing text after the tag)
+        # must be warned about even when an exact or valid-tagged
+        # sibling exists — the exact match suppresses the no-match
+        # warning, so without this the drop is silent (CodeRabbit PR
+        # #16 round 3).
         rejected = sorted(
             v for v in available
-            if v != name and not strict_variant.fullmatch(v)
-            and re.fullmatch(re.escape(name) + r" - \[.*\]", v))
+            if v != name and v.startswith(f"{name} - [")
+            and not strict_variant.fullmatch(v))
         if rejected:
+            # Jira controls these names; escape line breaks so a
+            # crafted picklist name cannot forge extra log lines
+            # (CWE-117). The prefix test newly lets newlines through:
+            # the old endswith-"]" regex could not match across them.
+            rejected_display = ", ".join(
+                v.replace("\n", "\\n").replace("\r", "\\r")
+                for v in rejected)
             _eprint(
-                f"WARNING: ignoring Jira picklist variant(s) of {name!r} "
-                "whose bracket tag carries unexpected characters: "
-                f"{', '.join(rejected)}. Only 'name - [tag]' variants "
-                "with letters, digits, spaces, dots, underscores and "
-                "dashes are adopted (JQL injection guard)."
+                f"WARNING: ignoring malformed Jira picklist variant(s) "
+                f"of {name!r}: {rejected_display}. Issues targeting "
+                "them are invisible to QG1. Only 'name - [tag]' variants "
+                "whose tag uses letters, digits, spaces, dots, "
+                "underscores and dashes, with nothing after the closing "
+                "bracket, are adopted (strict shape + JQL injection "
+                "guard)."
             )
         if variants:
             _eprint(
